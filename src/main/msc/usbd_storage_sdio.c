@@ -215,7 +215,13 @@ static int8_t STORAGE_Read (uint8_t lun,
     }
     //buf should be 32bit aligned, but usually is so we don't do byte alignment
     if (SD_ReadBlocks_DMA(blk_addr, (uint32_t*) buf, 512, blk_len) == 0) {
-        while (SD_CheckRead());
+        SD_Error_t status;
+        do {
+            status = SD_CheckRead();
+        } while (status == SD_BUSY);
+        if (status != SD_OK) {
+            return -1;
+        }
         while(SD_GetState() == false);
         mscSetActive();
         return 0;
@@ -240,7 +246,13 @@ static int8_t STORAGE_Write (uint8_t lun,
     }
     //buf should be 32bit aligned, but usually is so we don't do byte alignment
     if (SD_WriteBlocks_DMA(blk_addr, (uint32_t*) buf, 512, blk_len) == 0) {
-        while (SD_CheckWrite());
+        SD_Error_t status;
+        do {
+            status = SD_CheckWrite();
+        } while (status == SD_BUSY);
+        if (status != SD_OK) {
+            return -1;
+        }
         while(SD_GetState() == false);
         mscSetActive();
         return 0;
