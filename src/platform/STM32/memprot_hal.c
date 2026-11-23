@@ -41,7 +41,6 @@ void memProtConfigure(mpuRegion_t *regions, unsigned regionCount)
 
     // Setup common members
     MPU_InitStruct.Enable           = MPU_REGION_ENABLE;
-    MPU_InitStruct.SubRegionDisable = 0x00;
     MPU_InitStruct.TypeExtField     = MPU_TEX_LEVEL0;
 
     for (unsigned number = 0; number < regionCount; number++) {
@@ -53,6 +52,7 @@ void memProtConfigure(mpuRegion_t *regions, unsigned regionCount)
 
         MPU_InitStruct.Number      = number;
         MPU_InitStruct.BaseAddress = region->start;
+        MPU_InitStruct.SubRegionDisable = 0;
 
         if (region->size) {
             MPU_InitStruct.Size = region->size;
@@ -91,6 +91,17 @@ void memProtConfigure(mpuRegion_t *regions, unsigned regionCount)
 
             MPU_InitStruct.BaseAddress = alignedStart;
             MPU_InitStruct.Size = msbpos;
+
+            // PMSAv7 regions of at least 256 bytes have eight equal subregions.
+            if (region->trimSubregions && regionBytes >= 256) {
+                const uint32_t subregionBytes = regionBytes / 8;
+                for (unsigned i = 0; i < 8; i++) {
+                    const uint32_t subStart = alignedStart + i * subregionBytes;
+                    if (subStart >= region->end || subStart + subregionBytes <= region->start) {
+                        MPU_InitStruct.SubRegionDisable |= 1U << i;
+                    }
+                }
+            }
         }
 
         // Copy per region attributes

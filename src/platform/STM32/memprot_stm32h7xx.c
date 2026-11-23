@@ -47,19 +47,7 @@ mpuRegion_t mpuRegions[] = {
 #endif
 #ifdef USE_DMA_RAM
     {
-        // DMA transmit buffer in D2 SRAM1
-        // Reading needs cache coherence operation
-        .start      = (uint32_t)&dmaram_start,
-        .end        = (uint32_t)&dmaram_end,
-        .size       = 0,  // Size determined by ".end"
-        .perm       = MPU_REGION_FULL_ACCESS,
-        .exec       = MPU_INSTRUCTION_ACCESS_ENABLE,
-        .shareable  = MPU_ACCESS_SHAREABLE,
-        .cacheable  = MPU_ACCESS_CACHEABLE,
-        .bufferable = MPU_ACCESS_NOT_BUFFERABLE,
-    },
-    {
-        // A region in AXI RAM accessible from SDIO internal DMA
+        // AXI DMA clients maintain their own cache lines.
         .start      = (uint32_t)&dmarwaxi_start,
         .end        = (uint32_t)&dmarwaxi_end,
         .size       = 0,  // Size determined by ".end"
@@ -68,6 +56,19 @@ mpuRegion_t mpuRegions[] = {
         .shareable  = MPU_ACCESS_NOT_SHAREABLE,
         .cacheable  = MPU_ACCESS_CACHEABLE,
         .bufferable = MPU_ACCESS_NOT_BUFFERABLE,
+    },
+    {
+        // SPI skips cache maintenance in dmaram. Give it the higher region number
+        // so that it stays shareable where the two rounded MPU windows overlap.
+        .start      = (uint32_t)&dmaram_start,
+        .end        = (uint32_t)&dmaram_end,
+        .size       = 0,  // Size determined by ".end"
+        .perm       = MPU_REGION_FULL_ACCESS,
+        .exec       = MPU_INSTRUCTION_ACCESS_ENABLE,
+        .shareable  = MPU_ACCESS_SHAREABLE,
+        .cacheable  = MPU_ACCESS_CACHEABLE,
+        .bufferable = MPU_ACCESS_NOT_BUFFERABLE,
+        .trimSubregions = 1,
     },
 #endif
 };

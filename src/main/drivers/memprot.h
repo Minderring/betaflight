@@ -29,6 +29,7 @@ typedef struct mpuRegion_s {
     uint8_t  shareable;
     uint8_t  cacheable;
     uint8_t  bufferable;
+    uint8_t  trimSubregions; // Let lower-priority attributes apply outside the requested range.
 } mpuRegion_t;
 
 extern mpuRegion_t mpuRegions[];
