@@ -42,6 +42,7 @@
 #include "drivers/rangefinder/rangefinder_hcsr04.h"
 #include "drivers/rangefinder/rangefinder_lidartf.h"
 #include "drivers/rangefinder/rangefinder_lidarmt.h"
+#include "drivers/rangefinder/rangefinder_micovio.h"
 #include "drivers/rangefinder/rangefinder_nooploop.h"
 #include "drivers/rangefinder/rangefinder_upt1.h"
 #include "drivers/time.h"
@@ -68,15 +69,17 @@ int16_t rangefinderCfAltCm; // Complimentary Filter altitude
 
 rangefinder_t rangefinder;
 
-#define RANGEFINDER_HARDWARE_TIMEOUT_MS         500     // Accept 500ms of non-responsive sensor, report HW failure otherwise
-
 #define RANGEFINDER_DYNAMIC_THRESHOLD           600     //Used to determine max. usable rangefinder disatance
 #define RANGEFINDER_DYNAMIC_FACTOR              75
 
 PG_REGISTER_WITH_RESET_TEMPLATE(rangefinderConfig_t, rangefinderConfig, PG_RANGEFINDER_CONFIG, 0);
 
+#ifndef DEFAULT_RANGEFINDER_HARDWARE
+#define DEFAULT_RANGEFINDER_HARDWARE RANGEFINDER_NONE
+#endif
+
 PG_RESET_TEMPLATE(rangefinderConfig_t, rangefinderConfig,
-    .rangefinder_hardware = RANGEFINDER_NONE,
+    .rangefinder_hardware = DEFAULT_RANGEFINDER_HARDWARE,
 );
 
 #ifdef USE_RANGEFINDER_HCSR04
@@ -95,7 +98,7 @@ static bool rangefinderDetect(rangefinderDev_t * dev, uint8_t rangefinderHardwar
 {
     rangefinderType_e rangefinderHardware = RANGEFINDER_NONE;
 
-#if !defined(USE_RANGEFINDER_HCSR04) && !defined(USE_RANGEFINDER_TF) && !defined(USE_RANGEFINDER_NOOPLOOP) && !defined(USE_RANGEFINDER_UPT1)
+#if !defined(USE_RANGEFINDER_HCSR04) && !defined(USE_RANGEFINDER_TF) && !defined(USE_RANGEFINDER_NOOPLOOP) && !defined(USE_RANGEFINDER_UPT1) && !defined(USE_MICOVIO)
     UNUSED(dev);
 #endif
 
@@ -157,6 +160,15 @@ static bool rangefinderDetect(rangefinderDev_t * dev, uint8_t rangefinderHardwar
             break;
 #endif
 
+#ifdef USE_MICOVIO
+        case RANGEFINDER_MICOVIO:
+            if (micoVioRangefinderDetect(dev)) {
+                rangefinderHardware = RANGEFINDER_MICOVIO;
+                rescheduleTask(TASK_RANGEFINDER, TASK_PERIOD_MS(dev->delayMs));
+            }
+            break;
+#endif
+
         case RANGEFINDER_NONE:
             rangefinderHardware = RANGEFINDER_NONE;
             break;
@@ -184,6 +196,7 @@ void rangefinderResetDynamicThreshold(void)
 
 bool rangefinderInit(void)
 {
+    rangefinder.dev.sampleTimeUs = NULL;
     if (!rangefinderDetect(&rangefinder.dev, rangefinderConfig()->rangefinder_hardware)) {
         return false;
     }
@@ -206,13 +219,17 @@ bool rangefinderInit(void)
     return true;
 }
 
-static int32_t applyMedianFilter(int32_t newReading)
+static int32_t applyMedianFilter(int32_t newReading, bool reset)
 {
     #define DISTANCE_SAMPLES_MEDIAN 5
     static int32_t filterSamples[DISTANCE_SAMPLES_MEDIAN];
     static int filterSampleIndex = 0;
     static bool medianFilterReady = false;
 
+    if (reset) {
+        filterSampleIndex = 0;
+        medianFilterReady = false;
+    }
     if (newReading > RANGEFINDER_OUT_OF_RANGE) {// only accept samples that are in range
         filterSamples[filterSampleIndex] = newReading;
         ++filterSampleIndex;
@@ -308,8 +325,11 @@ bool rangefinderProcess(float cosTiltAngle)
         }
 
         if (distance >= 0) {
+            // Start a fresh median window when a timestamped stream resumes.
+            const bool resetMedian = rangefinder.dev.sampleTimeUs
+                && (rangefinder.calculatedAltitude < 0 || !rangefinderIsHealthy());
+            rangefinder.rawAltitude = applyMedianFilter(distance, resetMedian);
             rangefinder.lastValidResponseTimeMs = millis();
-            rangefinder.rawAltitude = applyMedianFilter(distance);
         } else if (distance == RANGEFINDER_OUT_OF_RANGE) {
             rangefinder.lastValidResponseTimeMs = millis();
             rangefinder.rawAltitude = RANGEFINDER_OUT_OF_RANGE;
@@ -378,6 +398,11 @@ int32_t rangefinderGetLatestAltitude(void)
 int32_t rangefinderGetLatestRawAltitude(void)
 {
     return rangefinder.rawAltitude;
+}
+
+const timeUs_t *rangefinderGetLatestSampleTimeUs(void)
+{
+    return rangefinder.dev.sampleTimeUs;
 }
 
 bool rangefinderIsHealthy(void)

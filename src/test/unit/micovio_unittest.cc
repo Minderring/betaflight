@@ -29,6 +29,8 @@
 
 extern "C" {
 #include "platform.h"
+#include "drivers/rangefinder/rangefinder.h"
+#include "drivers/rangefinder/rangefinder_micovio.h"
 #include "io/serial.h"
 #include "io/micovio.h"
 #include "blackbox/blackbox_micovio.h"
@@ -123,6 +125,71 @@ protected:
         }
     }
 };
+
+TEST_F(MicoVioTest, DownwardRangefinderSharesUartAndConsumesEachSampleOnce)
+{
+    rangefinderDev_t dev = {};
+    hasConfig = false;
+    EXPECT_FALSE(micoVioRangefinderDetect(&dev));
+    hasConfig = true;
+    ASSERT_TRUE(micoVioRangefinderDetect(&dev));
+    dev.init(&dev);
+    EXPECT_LT(dev.read(&dev), 0);
+
+    mavlink_distance_sensor_t distance = {};
+    distance.type = MAV_DISTANCE_SENSOR_LASER;
+    distance.orientation = MAV_SENSOR_ROTATION_PITCH_270;
+    distance.min_distance = 2;
+    distance.max_distance = 1200;
+    distance.current_distance = 103;
+    distance.signal_quality = 100;
+    // The receiver's 32-bit clock can wrap while the aircraft is powered.
+    now = std::numeric_limits<timeUs_t>::max() - 10000;
+    receive(distancePacket(distance));
+    const timeUs_t firstReceivedAt = now;
+    distance.id = 1;
+    receive(distancePacket(distance)); // An unrelated device must not overwrite the unread sample.
+    distance.id = 0;
+    EXPECT_EQ(103, dev.read(&dev));
+    ASSERT_NE(nullptr, dev.sampleTimeUs);
+    EXPECT_EQ(firstReceivedAt, *dev.sampleTimeUs);
+    EXPECT_EQ(RANGEFINDER_NO_NEW_DATA, dev.read(&dev));
+    receive(odometryPacket({}));
+    EXPECT_EQ(RANGEFINDER_NO_NEW_DATA, dev.read(&dev));
+
+    now += 23000;
+    distance.current_distance = 104;
+    distance.signal_quality = 0; // Unspecified quality, as when the MAVLink 2 extension is omitted.
+    receive(distancePacket(distance));
+    EXPECT_EQ(104, dev.read(&dev));
+    EXPECT_EQ(RANGEFINDER_NO_NEW_DATA, dev.read(&dev));
+
+    distance.signal_quality = 1; // MAVLink's explicitly invalid signal value.
+    receive(distancePacket(distance));
+    EXPECT_EQ(RANGEFINDER_OUT_OF_RANGE, dev.read(&dev));
+    distance.signal_quality = 90;
+    distance.current_distance = 1201;
+    receive(distancePacket(distance));
+    EXPECT_EQ(RANGEFINDER_OUT_OF_RANGE, dev.read(&dev));
+
+    distance.current_distance = 105;
+    distance.orientation = MAV_SENSOR_ROTATION_NONE;
+    receive(distancePacket(distance));
+    EXPECT_LT(dev.read(&dev), 0);
+    distance.orientation = MAV_SENSOR_ROTATION_PITCH_270;
+    distance.id = 1;
+    receive(distancePacket(distance));
+    EXPECT_LT(dev.read(&dev), 0);
+    distance.id = 0;
+    receive(distancePacket(distance));
+    EXPECT_EQ(105, dev.read(&dev));
+
+    receive(distancePacket(distance));
+    now += 500000; // Even an unread sample must expire.
+    EXPECT_EQ(RANGEFINDER_HARDWARE_FAILURE, dev.read(&dev));
+    receive(distancePacket(distance));
+    EXPECT_EQ(105, dev.read(&dev));
+}
 
 TEST_F(MicoVioTest, DecodesDistanceAndRecordsEveryWireByte)
 {

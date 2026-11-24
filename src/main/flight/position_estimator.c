@@ -96,6 +96,8 @@
 #define RANGEFINDER_MIN_ALT_CM  10
 
 #ifdef USE_RANGEFINDER
+#define RANGEFINDER_SAMPLE_TIMEOUT_US (1000U * RANGEFINDER_HARDWARE_TIMEOUT_MS)
+
 // Valid rangefinder sample for Z fusion and optical-flow scaling (driver returns cm).
 static bool rangefinderSampleAltitudeCm(float *altCm, float maxRangeCm)
 {
@@ -205,6 +207,7 @@ static bool baroOffsetSet = false;
 #ifdef USE_RANGEFINDER
 static float rangefinderAltOffsetCm = 0.0f;
 static bool rangefinderOffsetSet = false;
+static timeUs_t lastRangefinderSampleUs;
 #endif
 
 static void initZCalEntries(void)
@@ -343,6 +346,17 @@ static float opticalFlowR(int16_t quality)
 }
 #endif
 
+#if defined(USE_GPS) || defined(USE_BARO) || defined(USE_RANGEFINDER)
+static void recordZMeasurement(timeUs_t measuredAtUs)
+{
+    // Several sources can update within one tick. Keep the newest observation time.
+    if (!estimate.isValidZ || cmpTimeUs(measuredAtUs, lastZMeasurementUs) > 0) {
+        lastZMeasurementUs = measuredAtUs;
+    }
+    estimate.isValidZ = true;
+}
+#endif
+
 static void feedGPSMeasurements(timeUs_t nowUs)
 {
 #ifdef USE_GPS
@@ -409,7 +423,7 @@ static void feedGPSMeasurements(timeUs_t nowUs)
 
         const float gpsRelativeAltCm = gpsSol.llh.altCm - gpsAltOffsetCm;
         kalmanUpdatePosition(&kfUp, gpsRelativeAltCm, gpsAltR);
-        lastZMeasurementUs = nowUs;
+        recordZMeasurement(nowUs);
 
         zCal[CAL_Z_GPS].rawReading = gpsSol.llh.altCm;
         zCal[CAL_Z_GPS].active = true;
@@ -446,7 +460,7 @@ static void feedBaroMeasurements(timeUs_t nowUs)
     const float baroR = R_BARO_ALT / baroPreference;
 
     kalmanUpdatePosition(&kfUp, baroAltCm - baroAltOffsetCm, baroR);
-    lastZMeasurementUs = nowUs;
+    recordZMeasurement(nowUs);
 
     zCal[CAL_Z_BARO].rawReading = baroAltCm;
     zCal[CAL_Z_BARO].active = true;
@@ -469,6 +483,15 @@ static void feedRangefinderMeasurements(timeUs_t nowUs)
         return;
     }
 
+    const timeUs_t *sampleTimeUs = rangefinderGetLatestSampleTimeUs();
+    if (sampleTimeUs) {
+        if ((rangefinderOffsetSet && *sampleTimeUs == lastRangefinderSampleUs)
+            || nowUs - *sampleTimeUs >= RANGEFINDER_SAMPLE_TIMEOUT_US) {
+            return;
+        }
+        lastRangefinderSampleUs = *sampleTimeUs;
+    }
+
     if (!rangefinderOffsetSet) {
         rangefinderAltOffsetCm = altCm;
         rangefinderOffsetSet = true;
@@ -481,8 +504,15 @@ static void feedRangefinderMeasurements(timeUs_t nowUs)
         rfR *= 0.25f;  // even lower noise -> stronger pull
     }
 
-    kalmanUpdatePosition(&kfUp, altCm - rangefinderAltOffsetCm, rfR);
-    lastZMeasurementUs = nowUs;
+    const float relativeAltCm = altCm - rangefinderAltOffsetCm;
+    if (sampleTimeUs && altSource == ALTITUDE_SOURCE_RANGEFINDER_ONLY &&
+        (!estimate.isValidZ || nowUs - lastZMeasurementUs >= RANGEFINDER_SAMPLE_TIMEOUT_US)) {
+        // Start/reacquire at the observation, retaining the arm datum. Velocity is unknown.
+        kalmanInit(&kfUp, relativeAltCm, 0.0f, rfR, INITIAL_VEL_VAR, Q_ACCEL_Z);
+    } else {
+        kalmanUpdatePosition(&kfUp, relativeAltCm, rfR);
+    }
+    recordZMeasurement(sampleTimeUs ? *sampleTimeUs : nowUs);
 
     zCal[CAL_Z_RF].rawReading = altCm;
     zCal[CAL_Z_RF].active = true;
@@ -636,8 +666,15 @@ void positionEstimatorUpdate(void)
     } else {
         estimate.isValidXY = false;
     }
-    estimate.isValidZ = (lastZMeasurementUs > 0) &&
-                        (cmpTimeUs(nowUs, lastZMeasurementUs) < MEASUREMENT_TIMEOUT_US);
+    timeUs_t zTimeoutUs = MEASUREMENT_TIMEOUT_US;
+#ifdef USE_RANGEFINDER
+    if (positionConfig()->altitude_source == ALTITUDE_SOURCE_RANGEFINDER_ONLY && rangefinderGetLatestSampleTimeUs()) {
+        zTimeoutUs = RANGEFINDER_SAMPLE_TIMEOUT_US;
+    }
+#endif
+    if (nowUs - lastZMeasurementUs >= zTimeoutUs) {
+        estimate.isValidZ = false;
+    }
 
     // Trust: derived from position covariance (lower variance = higher trust)
     // Map variance to 0-1: trust = 1 / (1 + variance/scale)

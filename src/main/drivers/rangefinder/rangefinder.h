@@ -26,6 +26,7 @@
 #define RANGEFINDER_OUT_OF_RANGE        (-1)
 #define RANGEFINDER_HARDWARE_FAILURE    (-2)
 #define RANGEFINDER_NO_NEW_DATA         (-3)
+#define RANGEFINDER_HARDWARE_TIMEOUT_MS 500U
 
 typedef struct rangefinderHardwarePins_s {
     ioTag_t triggerTag;
@@ -49,6 +50,9 @@ typedef struct rangefinderDev_s {
     rangefinderOpInitFuncPtr init;
     rangefinderOpStartFuncPtr update;
     rangefinderOpReadFuncPtr read;
+
+    // Optional FC timestamp of the last sample returned by read(), stable between reads.
+    const timeUs_t *sampleTimeUs;
 } rangefinderDev_t;
 
 extern int16_t rangefinderMaxRangeCm;

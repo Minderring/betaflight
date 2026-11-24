@@ -49,12 +49,14 @@ gpsSolutionData_t gpsSol;
 static uint32_t enabledSensors = 0;
 static bool rfHealthy = false;
 static float rfAltCm = 0.0f;
+static const timeUs_t *rfSampleTime = nullptr;
 static float baroAltCm = 0.0f;
 static timeUs_t fakeMicros = 0;
 
 bool sensors(uint32_t mask) { return (enabledSensors & mask) != 0; }
 bool rangefinderIsHealthy(void) { return rfHealthy; }
 int32_t rangefinderGetLatestAltitude(void) { return lrintf(rfAltCm); }
+const timeUs_t *rangefinderGetLatestSampleTimeUs(void) { return rfSampleTime; }
 float getBaroAltitude(void) { return baroAltCm; }
 
 timeUs_t micros(void) { return fakeMicros; }
@@ -99,6 +101,7 @@ protected:
 
         enabledSensors = SENSOR_GPS | SENSOR_BARO | SENSOR_RANGEFINDER;
         rfHealthy = true;
+        rfSampleTime = nullptr;
         rfAltCm = 100.0f;
         baroAltCm = 100.0f;
         gpsSol.llh.altCm = 100.0f;
@@ -115,6 +118,42 @@ protected:
         positionEstimatorInit();
     }
 };
+
+TEST_F(PositionEstimatorTest, RangefinderOnlyUsesFreshInRangeMeasurements)
+{
+    positionConfigMutable()->altitude_source = ALTITUDE_SOURCE_RANGEFINDER_ONLY;
+    timeUs_t receivedAtUs = 10000;
+    rfSampleTime = &receivedAtUs;
+    stepEstimator();
+    ASSERT_TRUE(positionEstimatorIsValidZ());
+    const float baseline = positionEstimatorGetAltitudeCm();
+
+    // A busy estimator and healthy barometer/GPS cannot refresh or replace this Z observation.
+    rfAltCm = 180.0f;
+    baroAltCm += 1000;
+    gpsSol.llh.altCm += 1000;
+    stepEstimator(49);
+    EXPECT_TRUE(positionEstimatorIsValidZ());
+    EXPECT_NEAR(baseline, positionEstimatorGetAltitudeCm(), 0.01f);
+    stepEstimator();
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+
+    // A responding device can still report a distance outside the configured fusion range.
+    receivedAtUs = fakeMicros;
+    rfAltCm = 401.0f;
+    stepEstimator();
+    EXPECT_FALSE(positionEstimatorIsValidZ());
+
+    acc.accADC.z = 1.5f;
+    stepEstimator(80); // The inertial-only prediction accumulates both height and speed.
+    acc.accADC.z = 1.0f;
+    receivedAtUs = fakeMicros;
+    rfAltCm = 180.0f;
+    stepEstimator();
+    EXPECT_TRUE(positionEstimatorIsValidZ());
+    EXPECT_FLOAT_EQ(80.0f, positionEstimatorGetAltitudeCm());
+    EXPECT_FLOAT_EQ(0.0f, positionEstimatorGetAltitudeDerivative());
+}
 
 TEST_F(PositionEstimatorTest, RangefinderPreferFallsBackAndRecovers)
 {

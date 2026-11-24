@@ -285,10 +285,12 @@ motor_output_unittest_DEFINES := \
 		USE_DSHOT=
 
 micovio_unittest_SRC := \
+		$(USER_DIR)/drivers/rangefinder/rangefinder_micovio.c \
 		$(USER_DIR)/io/micovio.c
 
 micovio_unittest_DEFINES := \
 		USE_MICOVIO= \
+		USE_RANGEFINDER= \
 		USE_BLACKBOX= \
 		USE_SDCARD=
 

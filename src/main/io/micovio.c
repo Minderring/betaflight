@@ -26,6 +26,7 @@
 #ifdef USE_MICOVIO
 
 #include "blackbox/blackbox_micovio.h"
+#include "drivers/rangefinder/rangefinder_micovio.h"
 #include "drivers/time.h"
 #include "io/serial.h"
 #include "io/micovio.h"
@@ -99,6 +100,9 @@ static void acceptFrame(void)
         mavlink_msg_distance_sensor_decode(&message, &distance.message);
         distance.info = info;
         stats.distanceFrames++;
+#ifdef USE_RANGEFINDER
+        micoVioRangefinderReceive(&distance.message, info.receivedAtUs);
+#endif
     } else {
         mavlink_msg_odometry_decode(&message, &odometry.message);
         odometry.info = info;

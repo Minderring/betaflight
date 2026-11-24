@@ -43,6 +43,9 @@ typedef enum {
     RANGEFINDER_NOOPLOOP_FP   = 13,
     RANGEFINDER_NOOPLOOP_F2MINI = 14,
     RANGEFINDER_UPT1          = 15,
+#ifdef USE_MICOVIO
+    RANGEFINDER_MICOVIO       = 16,
+#endif
     RANGEFINDER_HARDWARE_COUNT,
 } rangefinderType_e;
 
@@ -69,6 +72,7 @@ bool rangefinderInit(void);
 
 int32_t rangefinderGetLatestAltitude(void);
 int32_t rangefinderGetLatestRawAltitude(void);
+const timeUs_t *rangefinderGetLatestSampleTimeUs(void);
 
 void rangefinderUpdate(void);
 bool rangefinderProcess(float cosTiltAngle);
