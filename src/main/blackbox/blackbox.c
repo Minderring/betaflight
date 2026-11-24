@@ -31,6 +31,7 @@
 #include "blackbox_encoding.h"
 #include "blackbox_fielddefs.h"
 #include "blackbox_io.h"
+#include "blackbox_micovio.h"
 
 #include "build/build_config.h"
 #include "build/debug.h"
@@ -611,9 +612,18 @@ static bool testBlackboxCondition(flightLogFieldCondition_e condition)
 
 static void blackboxSetState(blackboxState_e newState)
 {
+#ifdef USE_MICOVIO_LOG
+    // These two Blackbox header transitions wait for the global FS cache to drain.
+    blackboxMicoVioSetHeaderFlush(newState == BLACKBOX_STATE_CACHE_FLUSH);
+#endif
     //Perform initial setup required for the new state
     switch (newState) {
     case BLACKBOX_STATE_PREPARE_LOG_FILE:
+#ifdef USE_MICOVIO_LOG
+        if (blackboxConfig()->device == BLACKBOX_DEVICE_SDCARD) {
+            blackboxMicoVioStart();
+        }
+#endif
         blackboxLoggedAnyFrames = false;
         break;
     case BLACKBOX_STATE_SEND_HEADER:
@@ -639,6 +649,9 @@ static void blackboxSetState(blackboxState_e newState)
 #endif
         break;
     case BLACKBOX_STATE_SHUTTING_DOWN:
+#ifdef USE_MICOVIO_LOG
+        blackboxMicoVioStop();
+#endif
         xmitState.u.startTime = millis();
         break;
 
@@ -2219,6 +2232,9 @@ void blackboxUpdate(timeUs_t currentTimeUs)
             && blackboxState != BLACKBOX_STATE_ERASED)
 #endif
         {
+#ifdef USE_MICOVIO_LOG
+            blackboxMicoVioStop();
+#endif
             blackboxSetState(BLACKBOX_STATE_STOPPED);
             // ensure we reset the test mode flag if we stop due to full memory card
             if (startedLoggingInTestMode) {

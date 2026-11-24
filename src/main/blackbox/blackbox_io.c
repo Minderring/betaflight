@@ -44,6 +44,7 @@
 
 #include "blackbox.h"
 #include "blackbox_io.h"
+#include "blackbox_micovio.h"
 
 #include "common/maths.h"
 
@@ -124,6 +125,11 @@ void blackboxWrite(uint8_t value)
 #endif
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (blackboxMicoVioWriteBfl(blackboxSDCard.logFile, &value, 1)) {
+            break;
+        }
+#endif
         afatfs_fputc(blackboxSDCard.logFile, value);
         break;
 #endif
@@ -188,6 +194,11 @@ int blackboxWriteString(const char *s)
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
         length = strlen(s);
+#ifdef USE_MICOVIO_LOG
+        if (blackboxMicoVioWriteBfl(blackboxSDCard.logFile, (const uint8_t *)s, length)) {
+            break;
+        }
+#endif
         afatfs_fwrite(blackboxSDCard.logFile, (const uint8_t*) s, length); // Ignore failures due to buffers filling up
         break;
 #endif // USE_SDCARD
@@ -266,7 +277,14 @@ bool blackboxDeviceFlushForce(void)
         // However the "flush" only queues one dirty sector each time and the process is asynchronous. So after
         // the last dirty sector is queued the flush returns true even though the sector may not actually have
         // been physically written to the SD card yet.
-        return afatfs_flush();
+        {
+            bool flushed = afatfs_flush();
+#ifdef USE_MICOVIO_LOG
+            return flushed && !blackboxMicoVioGetStats()->bflQueuedBytes;
+#else
+            return flushed;
+#endif
+        }
 #endif // USE_SDCARD
 #ifdef USE_BLACKBOX_VIRTUAL
     case BLACKBOX_DEVICE_VIRTUAL:
@@ -285,6 +303,12 @@ bool blackboxDeviceFlushForceComplete(void)
     switch (blackboxConfig()->device) {
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (blackboxMicoVioGetStats()->bflQueuedBytes) {
+            blackboxDeviceFlushForce();
+            return false;
+        }
+#endif
         if (afatfs_sectorCacheInSync()) {
             return true;
         } else {
@@ -494,6 +518,9 @@ static void blackboxLogFileCreated(afatfsFilePtr_t file)
         blackboxSDCard.logFile = file;
 
         blackboxSDCard.largestLogFileNumber++;
+#ifdef USE_MICOVIO_LOG
+        blackboxMicoVioSetLogNumber(blackboxSDCard.largestLogFileNumber);
+#endif
 
         blackboxSDCard.state = BLACKBOX_SDCARD_READY_TO_LOG;
     } else {
@@ -515,7 +542,13 @@ static void blackboxCreateLogFile(void)
 
     blackboxSDCard.state = BLACKBOX_SDCARD_WAITING;
 
-    afatfs_fopen(filename, "as", blackboxLogFileCreated);
+    const char *mode = "as";
+#ifdef USE_MICOVIO_LOG
+    if (blackboxMicoVioGetStats()->active) {
+        mode = "ap";
+    }
+#endif
+    afatfs_fopen(filename, mode, blackboxLogFileCreated);
 }
 
 /**
@@ -545,8 +578,12 @@ static bool blackboxSDCardBeginLog(void)
         while (afatfs_findNext(blackboxSDCard.logDirectory, &blackboxSDCard.logDirectoryFinder, &directoryEntry) == AFATFS_OPERATION_SUCCESS) {
             if (directoryEntry && !fat_isDirectoryEntryTerminator(directoryEntry)) {
                 // If this is a log file, parse the log number from the filename
-                if (strncmp(directoryEntry->filename, LOGFILE_PREFIX, strlen(LOGFILE_PREFIX)) == 0
-                    && strncmp(directoryEntry->filename + 8, LOGFILE_SUFFIX, strlen(LOGFILE_SUFFIX)) == 0) {
+                bool logExtension = strncmp(directoryEntry->filename + 8, LOGFILE_SUFFIX, 3) == 0;
+#ifdef USE_MICOVIO_LOG
+                // A paired telemetry file may remain after its BFL was removed.
+                logExtension |= strncmp(directoryEntry->filename + 8, "TLM", 3) == 0;
+#endif
+                if (logExtension && strncmp(directoryEntry->filename, LOGFILE_PREFIX, strlen(LOGFILE_PREFIX)) == 0) {
                     char logSequenceNumberString[6];
 
                     memcpy(logSequenceNumberString, directoryEntry->filename + 3, 5);
@@ -628,6 +665,11 @@ bool blackboxDeviceEndLog(bool retainLog)
     switch (blackboxConfig()->device) {
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (!blackboxMicoVioCanEnd()) {
+            return false;
+        }
+#endif
         // Keep retrying until the close operation queues
         if (
             (retainLog && afatfs_fclose(blackboxSDCard.logFile, NULL))
@@ -738,6 +780,9 @@ void blackboxReplenishHeaderBudget(void)
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
         freeSpace = afatfs_getFreeBufferSpace();
+#ifdef USE_MICOVIO_LOG
+        freeSpace = MIN(freeSpace, blackboxMicoVioBflSpace());
+#endif
         break;
 #endif
 #ifdef USE_BLACKBOX_VIRTUAL

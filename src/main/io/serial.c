@@ -321,6 +321,13 @@ void pgResetFn_serialConfig(serialConfig_t *serialConfig)
     }
 #endif
 
+#if defined(USE_MICOVIO) && defined(MICOVIO_UART)
+    serialPortConfig_t *vioPort = findInPortConfigs_identifier(serialConfig->portConfigs, SERIAL_PORT_COUNT, MICOVIO_UART);
+    if (vioPort) {
+        vioPort->functionMask = FUNCTION_MICOVIO;
+    }
+#endif
+
 #ifdef SBUS_TELEMETRY_UART
     serialPortConfig_t *serialTelemetryUartConfig = serialFindPortConfigurationMutable(SBUS_TELEMETRY_UART);
     if (serialTelemetryUartConfig) {

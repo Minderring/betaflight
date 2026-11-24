@@ -62,6 +62,12 @@ arming_prevention_unittest_SRC := \
 arming_prevention_unittest_DEFINES := \
             USE_GPS_RESCUE=
 
+asyncfatfs_pooled_unittest_SRC := \
+		$(USER_DIR)/io/asyncfatfs/asyncfatfs.c \
+		$(USER_DIR)/io/asyncfatfs/fat_standard.c
+
+asyncfatfs_pooled_unittest_DEFINES := USE_MICOVIO=
+
 atomic_unittest_SRC := \
 		$(USER_DIR)/build/atomic.c \
 		$(TEST_DIR)/atomic_unittest_c.c
@@ -278,6 +284,14 @@ motor_output_unittest_SRC := \
 motor_output_unittest_DEFINES := \
 		USE_DSHOT=
 
+micovio_unittest_SRC := \
+		$(USER_DIR)/io/micovio.c
+
+micovio_unittest_DEFINES := \
+		USE_MICOVIO= \
+		USE_BLACKBOX= \
+		USE_SDCARD=
+
 sdcard_sdio_unittest_SRC := \
 		$(USER_DIR)/drivers/sdcard_sdio_baremetal.c
 
@@ -285,6 +299,13 @@ sdcard_sdio_unittest_DEFINES := \
 		USE_SDCARD_SDIO= \
 		ENABLE_SDIO_EXTERNAL_DMA=0 \
 		ENABLE_SDIO_ABORT_TRANSFER=1
+
+blackbox_micovio_unittest_SRC := \
+		$(USER_DIR)/blackbox/blackbox_micovio.c
+
+blackbox_micovio_unittest_DEFINES := \
+		USE_MICOVIO= \
+		USE_SDCARD=
 
 msp_serial_unittest_SRC := \
 		$(USER_DIR)/msp/msp_serial.c \

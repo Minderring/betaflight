@@ -40,6 +40,9 @@
 #ifndef UART_RX_BUFFER_SIZE
 #define UART_RX_BUFFER_SIZE     256
 #endif
+#ifndef UART4_RX_BUFFER_SIZE
+#define UART4_RX_BUFFER_SIZE UART_RX_BUFFER_SIZE
+#endif
 #ifndef UART_TX_BUFFER_SIZE
 #ifdef USE_MSP_DISPLAYPORT
 #define UART_TX_BUFFER_SIZE     1280
@@ -209,12 +212,11 @@ void uartDmaIrqHandler(dmaChannelDescriptor_t* descriptor);
 bool checkUsartTxOutput(uartPort_t *s);
 void uartTxMonitor(uartPort_t *s);
 
-#define UART_BUFFER(type, n, rxtx) type volatile uint8_t uart ## n ## rxtx ## xBuffer[UART_ ## rxtx ## X_BUFFER_SIZE]
+#define UART_BUFFER_PAIR(n, txAttribute, rxAttribute, rxSize)       \
+    txAttribute volatile uint8_t uart ## n ## TxBuffer[UART_TX_BUFFER_SIZE]; \
+    rxAttribute volatile uint8_t uart ## n ## RxBuffer[rxSize]
 
-#define UART_BUFFERS_EXTERN(n)                \
-    UART_BUFFER(extern, n, R);                \
-    UART_BUFFER(extern, n, T); struct dummy_s \
-/**/
+#define UART_BUFFERS_EXTERN(n) UART_BUFFER_PAIR(n, extern, extern, UART_RX_BUFFER_SIZE)
 
 #ifdef USE_UART0
 UART_BUFFERS_EXTERN(0);
@@ -233,7 +235,7 @@ UART_BUFFERS_EXTERN(3);
 #endif
 
 #ifdef USE_UART4
-UART_BUFFERS_EXTERN(4);
+UART_BUFFER_PAIR(4, extern, extern, UART4_RX_BUFFER_SIZE);
 #endif
 
 #ifdef USE_UART5

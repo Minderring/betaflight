@@ -24,6 +24,8 @@
 
 #include "platform.h"
 
+#include "blackbox/blackbox_micovio.h"
+
 #include "build/debug.h"
 
 #include "cli/cli.h"
@@ -69,6 +71,7 @@
 #include "io/gimbal_control.h"
 #include "io/gps.h"
 #include "io/ledstrip.h"
+#include "io/micovio.h"
 #include "io/piniobox.h"
 #include "io/serial.h"
 #include "io/transponder_ir.h"
@@ -116,6 +119,14 @@
 #endif
 
 #include "tasks.h"
+
+#ifdef USE_MICOVIO
+static void taskUpdateMicoVio(timeUs_t currentTimeUs)
+{
+    micoVioUpdate(currentTimeUs);
+    blackboxMicoVioPoll();
+}
+#endif
 
 // taskUpdateRxMain() has occasional peaks in execution time so normal moving average duration estimation doesn't work
 // Decay the estimated max task duration by 1/(1 << RX_TASK_DECAY_SHIFT) on every invocation
@@ -392,6 +403,9 @@ task_attribute_t task_attributes[TASK_COUNT] = {
 
     [TASK_RX] = DEFINE_TASK("RX", NULL, rxUpdateCheck, taskUpdateRxMain, TASK_PERIOD_HZ(33), TASK_PRIORITY_HIGH), // If event-based scheduling doesn't work, fallback to periodic scheduling
     [TASK_DISPATCH] = DEFINE_TASK("DISPATCH", NULL, NULL, dispatchProcess, TASK_PERIOD_HZ(1000), TASK_PRIORITY_HIGH),
+#ifdef USE_MICOVIO
+    [TASK_MICOVIO] = DEFINE_TASK("MICOVIO", NULL, NULL, taskUpdateMicoVio, TASK_PERIOD_HZ(1000), TASK_PRIORITY_MEDIUM),
+#endif
 
 #ifdef USE_BEEPER
     [TASK_BEEPER] = DEFINE_TASK("BEEPER", NULL, NULL, beeperUpdate, TASK_PERIOD_HZ(100), TASK_PRIORITY_LOW),
@@ -522,6 +536,9 @@ void tasksInit(void)
 
     setTaskEnabled(TASK_SERIAL, true);
     rescheduleTask(TASK_SERIAL, TASK_PERIOD_HZ(serialConfig()->serial_update_rate_hz));
+#ifdef USE_MICOVIO
+    setTaskEnabled(TASK_MICOVIO, micoVioInit());
+#endif
 
     const bool useBatteryVoltage = batteryConfig()->voltageMeterSource != VOLTAGE_METER_NONE;
     setTaskEnabled(TASK_BATTERY_VOLTAGE, useBatteryVoltage);

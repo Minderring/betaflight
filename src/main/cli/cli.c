@@ -36,6 +36,7 @@ bool cliMode = false;
 #ifdef USE_CLI
 
 #include "blackbox/blackbox.h"
+#include "blackbox/blackbox_micovio.h"
 
 #include "build/build_config.h"
 #include "build/debug.h"
@@ -119,6 +120,7 @@ bool cliMode = false;
 #include "io/gimbal.h"
 #include "io/gps.h"
 #include "io/ledstrip.h"
+#include "io/micovio.h"
 #include "io/serial.h"
 #include "io/transponder_ir.h"
 #include "io/usb_msc.h"
@@ -6108,6 +6110,34 @@ RAM_CODE static void cliStatus(const char *cmdName, char *cmdline)
         }
     }
 #endif /* USE_SENSOR_NAMES */
+
+#ifdef USE_MICOVIO
+    const micoVioStats_t *vio = micoVioGetStats();
+    const serialPortConfig_t *vioPort = findSerialPortConfig(FUNCTION_MICOVIO);
+    cliPrintLinef("MicoVIO: %s %s 921600, distance=%u odometry=%u frameErrors=%u sequenceGaps=%u",
+        vioPort ? serialName(vioPort->identifier, invalidName) : "NO PORT", vio->portOpen ? "RX" : "CLOSED",
+        vio->distanceFrames, vio->odometryFrames, vio->frameErrors, vio->sequenceGaps);
+    const micoVioDistance_t *range = micoVioDistance();
+    if (range) {
+        cliPrintLinef("  DISTANCE_SENSOR: %u cm, orientation=%u signal_quality=%u age=%u ms",
+            range->message.current_distance, range->message.orientation, range->message.signal_quality,
+            (unsigned)((micros() - range->info.receivedAtUs) / 1000));
+    }
+    const micoVioOdometry_t *odom = micoVioOdometry();
+    if (odom) {
+        cliPrintLinef("  ODOMETRY: frame_id=%u child_frame_id=%u quality=%d reset_counter=%u age=%u ms",
+            odom->message.frame_id, odom->message.child_frame_id, odom->message.quality, odom->message.reset_counter,
+            (unsigned)((micros() - odom->info.receivedAtUs) / 1000));
+    }
+#ifdef USE_MICOVIO_LOG
+    const blackboxMicoVioStats_t *vioLog = blackboxMicoVioGetStats();
+    cliPrintLinef("MicoVIO SD: log=%u active=%u received=%u dropped=%u writtenBytes=%u queuedBytes=%u peakBytes=%u abandonedBytes=%u ioErrors=%u",
+        vioLog->logNumber, vioLog->active, vioLog->receivedPackets, vioLog->droppedPackets,
+        vioLog->writtenBytes, vioLog->queuedBytes, vioLog->peakQueuedBytes, vioLog->abandonedBytes, vioLog->ioErrors);
+    cliPrintLinef("  BFL: droppedBytes=%u queuedBytes=%u peakBytes=%u",
+        vioLog->bflDroppedBytes, vioLog->bflQueuedBytes, vioLog->bflPeakQueuedBytes);
+#endif
+#endif
 
 #ifdef USE_GPS
     cliPrint("GPS: ");
