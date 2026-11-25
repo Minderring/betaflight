@@ -33,6 +33,7 @@
 #include "flight/autopilot.h"
 #include "flight/failsafe.h"
 #include "flight/flight_plan_nav.h"
+#include "flight/mixer.h"
 #include "flight/position.h"
 #include "flight/position_nav.h"
 
@@ -45,6 +46,7 @@ static const float taskIntervalSeconds = HZ_TO_INTERVAL(ALTHOLD_TASK_RATE_HZ); /
 
 typedef struct {
     bool isActive;
+    bool firstUpdate;
     float targetAltitudeCm;
     float maxClimbRate;
     float targetVelocity;
@@ -78,17 +80,20 @@ void altHoldInit(void)
     altHoldReset();
 }
 
-static void altHoldProcessTransitions(void) {
-
+void altHoldProcessTransitions(void)
+{
     if (FLIGHT_MODE(ALT_HOLD_MODE)) {
         if (!altHold.isActive) {
             altHoldReset();
-            autopilotCaptureHoverThrottleForAltHold();
+            autopilotStartAltHoldThrottle(mixerGetThrottleBeforeMotorMix());
             altHold.isActive = true;
+            altHold.firstUpdate = true;
         }
     } else {
         if (altHold.isActive) {
-            resetAltitudeControl();  // Reset throttle output when exiting altitude hold
+            if (!FLIGHT_MODE(GPS_RESCUE_MODE)) {
+                resetAltitudeControl();
+            }
             autopilotClearAltHoldHoverThrottle();
         }
         altHold.isActive = false;
@@ -157,7 +162,8 @@ static void altHoldUpdate(void)
     float targetAltitudeCm = altHold.targetAltitudeCm; 
     float targetAltitudeVelocity = altHold.targetVelocity;
 
-    if (positionNavHasActiveTarget()) {
+    const bool hasNavTarget = positionNavHasActiveTarget();
+    if (hasNavTarget) {
         const positionNavCommand_t *navCmd = positionNavGetActiveCommand();
         if (navCmd->includeAltitude) {
             targetAltitudeCm = navCmd->targetPosEfM.z * 100.0f;
@@ -170,6 +176,16 @@ static void altHoldUpdate(void)
         }
     }
 
+    if (altHold.firstUpdate) {
+        // Use the incoming collective as a hover estimate only when the pilot requests no vertical motion.
+        // Low stick can also request hold, despite having commanded idle immediately before the switch.
+        if (targetAltitudeVelocity == 0.0f && calculateThrottleStatus() != THROTTLE_LOW
+            && !failsafeIsActive() && !FLIGHT_MODE(AUTOPILOT_MODE)
+            && !hasNavTarget && !flightPlanNavIsRescueDescentActive()) {
+            autopilotMatchAltHoldHoverThrottle();
+        }
+        altHold.firstUpdate = false;
+    }
     altitudeControl(targetAltitudeCm, taskIntervalSeconds, targetAltitudeVelocity, altHoldMaxClimbRate());
 }
 

@@ -43,7 +43,8 @@ void autopilotSetNavHeadingOverride(bool valid, float headingDeg); // mission pr
 void initPositionHold(void);
 void positionControlReanchor(void);
 uint16_t autopilotGetEffectiveHoverThrottlePwm(void);
-void autopilotCaptureHoverThrottleForAltHold(void);
+void autopilotStartAltHoldThrottle(float previousThrottle);
+void autopilotMatchAltHoldHoverThrottle(void);
 void autopilotClearAltHoldHoverThrottle(void);
 bool isBelowLandingAltitude(void);
 float getAutopilotThrottle(void);

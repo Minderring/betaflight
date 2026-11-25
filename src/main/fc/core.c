@@ -1182,6 +1182,10 @@ void processRxModes(timeUs_t currentTimeUs)
     } else {
         DISABLE_FLIGHT_MODE(ALT_HOLD_MODE);
     }
+#ifndef USE_WING
+    // The mixer runs faster than the altitude task and can consume the new mode on its next tick.
+    altHoldProcessTransitions();
+#endif
 #endif
 
 #ifdef USE_POSITION_HOLD

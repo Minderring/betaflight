@@ -37,6 +37,7 @@ extern "C" {
     #include "flight/autopilot_multirotor.h"
     #include "flight/failsafe.h"
     #include "flight/imu.h"
+    #include "flight/mixer.h"
     #include "flight/pid.h"
     #include "flight/position.h"
     #include "flight/position_estimator.h"
@@ -66,6 +67,7 @@ extern "C" {
     extern float testAltitudeCm;
     extern float testAltitudeDerivativeCmS;
     extern float testCosTiltAngle;
+    extern float testPreviousCollective;
     extern throttleStatus_e testThrottleStatus;
 }
 
@@ -84,6 +86,9 @@ protected:
         memset(&gpsSol, 0, sizeof(gpsSol));
         memset(rcCommand, 0, sizeof(rcCommand));
         flightModeFlags = 0;
+        armingFlags = ARMED;
+        debugMode = DEBUG_AUTOPILOT_ALTITUDE;
+        testPreviousCollective = 0.0f;
         millisRW = 0;
         testAltitudeCm = 0.0f;
         testAltitudeDerivativeCmS = 0.0f;
@@ -207,6 +212,93 @@ TEST_F(AltholdControlUnittest, AltitudeControlCompensatesForTilt)
     EXPECT_GT(tiltedThrottle, levelThrottle);
 }
 
+TEST_F(AltholdControlUnittest, ProcessedHoverThrottleUsesFullMixerRange)
+{
+    autopilotConfigMutable()->hoverThrottle = 1300;
+    for (const uint16_t minCheck : {1000, 1050, 1150}) {
+        rxConfigMutable()->mincheck = minCheck;
+        altitudeControl(0.0f, 0.01f, 0.0f, 500.0f);
+        EXPECT_NEAR(getAutopilotThrottle(), 0.30f, 0.00001f);
+    }
+}
+
+TEST_F(AltholdControlUnittest, HoldsPreviousCollectiveUntilFirstAltitudeUpdate)
+{
+    // LOG00003 entered at 30% collective, inside the 1275 hover deadband and slowly climbing.
+    autopilotConfig_t *ap = autopilotConfigMutable();
+    ap->hoverThrottle = 1275;
+    ap->altitudeP = ap->altitudeI = ap->altitudeD = ap->altitudeF = 30;
+    altHoldConfigMutable()->deadband = 20;
+    autopilotInit();
+    altHoldInit();
+    testThrottleStatus = THROTTLE_HIGH;
+    rcCommand[THROTTLE] = 1300;
+    testPreviousCollective = 0.30f;
+    testAltitudeCm = 113;
+    testAltitudeDerivativeCmS = 20;
+    flightModeFlags |= ALT_HOLD_MODE;
+    altHoldProcessTransitions();
+    EXPECT_FLOAT_EQ(getAutopilotThrottle(), 0.30f);
+    testPreviousCollective = 0.40f;
+    altHoldProcessTransitions(); // A second RX update before the altitude task must not recapture.
+    EXPECT_FLOAT_EQ(getAutopilotThrottle(), 0.30f);
+
+    updateAltHold(10000);
+    EXPECT_NEAR(getAutopilotThrottle(), 0.294f, 0.0001f); // -6 PWM from climb damping.
+    EXPECT_EQ(debug[2], 113);
+    EXPECT_EQ(debug[7], 0);
+
+    testAltitudeCm = 67;
+    testAltitudeDerivativeCmS = -100;
+    updateAltHold(20000);
+    EXPECT_GT(getAutopilotThrottle(), 0.33f);
+    EXPECT_EQ(debug[2], 113);
+
+    flightModeFlags &= ~ALT_HOLD_MODE;
+    altHoldProcessTransitions(); // Both mode edges can occur between two altitude updates.
+    testPreviousCollective = 0.34f;
+    testAltitudeDerivativeCmS = 0;
+    flightModeFlags |= ALT_HOLD_MODE;
+    altHoldProcessTransitions();
+    EXPECT_FLOAT_EQ(getAutopilotThrottle(), 0.34f);
+    updateAltHold(40000);
+    EXPECT_NEAR(getAutopilotThrottle(), 0.34f, 0.0001f);
+    EXPECT_EQ(debug[2], 67);
+}
+
+TEST_F(AltholdControlUnittest, DisabledAltitudeIntegralDoesNotAddEntryTrim)
+{
+    autopilotConfigMutable()->hoverThrottle = 1275;
+    autopilotConfigMutable()->altitudeI = 0;
+    autopilotInit();
+    rcCommand[THROTTLE] = 1300;
+    testThrottleStatus = THROTTLE_HIGH;
+    testPreviousCollective = 0.33f;
+    flightModeFlags |= ALT_HOLD_MODE;
+    altHoldProcessTransitions();
+    EXPECT_FLOAT_EQ(getAutopilotThrottle(), 0.33f);
+    updateAltHold(10000);
+    EXPECT_NEAR(getAutopilotThrottle(), 0.275f, 0.0001f);
+    EXPECT_EQ(debug[5], 0);
+}
+
+TEST_F(AltholdControlUnittest, FirstCommandHonorsPilotClimbAndAutomaticThrottleLimits)
+{
+    autopilotConfigMutable()->altitudeF = 30;
+    autopilotConfigMutable()->throttleMax = 1600;
+    autopilotInit();
+    testPreviousCollective = 0.32f;
+    rcCommand[THROTTLE] = 2000;
+    testThrottleStatus = THROTTLE_HIGH;
+    flightModeFlags |= ALT_HOLD_MODE;
+    altHoldProcessTransitions();
+    EXPECT_FLOAT_EQ(getAutopilotThrottle(), 0.32f);
+    updateAltHold(10000);
+    EXPECT_GT(debug[2], 0);
+    EXPECT_GT(debug[7], 0);
+    EXPECT_NEAR(getAutopilotThrottle(), 0.60f, 0.0001f);
+}
+
 // STUBS
 
 extern "C" {
@@ -224,6 +316,7 @@ extern "C" {
     float testAltitudeCm = 0.0f;
     float testAltitudeDerivativeCmS = 0.0f;
     float testCosTiltAngle = 1.0f;
+    float testPreviousCollective = 0.0f;
     throttleStatus_e testThrottleStatus = THROTTLE_LOW;
 
     float getAltitudeCm(void) { return testAltitudeCm; }
@@ -231,6 +324,7 @@ extern "C" {
     float getAltitudeCmControl(void) { return testAltitudeCm; }
     float getAltitudeDerivativeControl(void) { return testAltitudeDerivativeCmS; }
     float getCosTiltAngle(void) { return testCosTiltAngle; }
+    float mixerGetThrottleBeforeMotorMix(void) { return testPreviousCollective; }
     float getGpsDataIntervalSeconds(void) { return 0.01f; }
 
     float rcCommand[4];

@@ -108,6 +108,9 @@ void stopMotors(void)
 static FAST_DATA_ZERO_INIT float throttle = 0;
 static FAST_DATA_ZERO_INIT float rcThrottle = 0;
 static FAST_DATA_ZERO_INIT float mixerThrottle = 0;
+#if defined(USE_ALTITUDE_HOLD) && !defined(USE_WING)
+static FAST_DATA_ZERO_INIT float throttleBeforeMotorMix;
+#endif
 static FAST_DATA_ZERO_INIT float motorOutputMin;
 static FAST_DATA_ZERO_INIT float motorRangeMin;
 static FAST_DATA_ZERO_INIT float motorRangeMax;
@@ -812,6 +815,10 @@ FAST_CODE_NOINLINE void mixTable(timeUs_t currentTimeUs)
     }
 #endif
 
+#if defined(USE_ALTITUDE_HOLD) && !defined(USE_WING)
+    // Capture the collective at the same point where the altitude controller takes ownership.
+    throttleBeforeMotorMix = throttle;
+#endif
     motorMixRange = motorMixMax - motorMixMin;
 
     // note that here airmodeEnabled is true also when Launch Control is active
@@ -853,6 +860,13 @@ float mixerGetThrottle(void)
 {
     return mixerThrottle;
 }
+
+#if defined(USE_ALTITUDE_HOLD) && !defined(USE_WING)
+float mixerGetThrottleBeforeMotorMix(void)
+{
+    return throttleBeforeMotorMix;
+}
+#endif
 
 float mixerGetRcThrottle(void)
 {

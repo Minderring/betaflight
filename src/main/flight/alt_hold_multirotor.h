@@ -27,6 +27,7 @@
 #define ALTHOLD_TASK_RATE_HZ 100         // hz
 
 void altHoldInit(void);
+void altHoldProcessTransitions(void);
 void updateAltHold(timeUs_t currentTimeUs);
 bool isAltHoldActive(void);
 

@@ -277,13 +277,25 @@ uint16_t autopilotGetEffectiveHoverThrottlePwm(void)
     return AP_HOVER_THROTTLE_DEFAULT;
 }
 
-void autopilotCaptureHoverThrottleForAltHold(void)
+void autopilotStartAltHoldThrottle(float previousThrottle)
 {
+    throttleOut = previousThrottle;
     if (autopilotConfig()->hoverThrottle != 0) {
         altHoldCapturedHoverPwm = 0;
         return;
     }
     altHoldCapturedHoverPwm = (uint16_t)lrintf(constrainf(rcCommand[THROTTLE], (float)AP_HOVER_THROTTLE_CAPTURE_MIN, (float)AP_HOVER_THROTTLE_CAPTURE_MAX));
+}
+
+void autopilotMatchAltHoldHoverThrottle(void)
+{
+    if (altitudeKi > 0.0f) {
+        // Seed only the level-flight hover bias. Leave vertical-speed damping
+        // and the normal feedback terms in effect on the first command.
+        const float verticalThrottle = throttleOut * PWM_RANGE * fmaxf(getCosTiltAngle(), 0.5f);
+        const float hoverOffset = (float)autopilotGetEffectiveHoverThrottlePwm() - PWM_RANGE_MIN;
+        altitudeI = constrainf(verticalThrottle - hoverOffset, -ALTITUDE_I_LIMIT, ALTITUDE_I_LIMIT);
+    }
 }
 
 void autopilotClearAltHoldHoverThrottle(void)
@@ -332,8 +344,15 @@ void altitudeControl(float targetAltitudeCm, float taskIntervalS, float targetAl
     float newThrottle = PWM_RANGE_MIN + throttleOffset;
     newThrottle = constrainf(newThrottle, autopilotConfig()->throttleMin, autopilotConfig()->throttleMax);
 
-    throttleOut = scaleRangef(newThrottle, MAX(rxConfig()->mincheck, PWM_RANGE_MIN), PWM_RANGE_MAX, 0.0f, 1.0f);
-    throttleOut = constrainf(throttleOut, 0.0f, 1.0f);
+    // Alt Hold's hover point and limits are in processed RC units, just like the manual mixer input.
+    float outputMinPwm = PWM_RANGE_MIN;
+#if defined(USE_GPS_RESCUE) && !ENABLE_RESCUE_PLAN
+    if (FLIGHT_MODE(GPS_RESCUE_MODE)) {
+        // Preserve the throttle calibration used by the standalone GPS Rescue controller.
+        outputMinPwm = MAX(rxConfig()->mincheck, PWM_RANGE_MIN);
+    }
+#endif
+    throttleOut = constrainf((newThrottle - outputMinPwm) / (PWM_RANGE_MAX - outputMinPwm), 0.0f, 1.0f);
 
     DEBUG_SET(DEBUG_AUTOPILOT_ALTITUDE, 0, lrintf(newThrottle));
     DEBUG_SET(DEBUG_AUTOPILOT_ALTITUDE, 1, lrintf(tiltMultiplier * 100));
