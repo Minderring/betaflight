@@ -110,6 +110,16 @@ protected:
         mavlink_msg_odometry_encode_status(42, 191, &sender, &msg, &o);
         return encode(msg);
     }
+    static mavlink_odometry_t localOdometry()
+    {
+        mavlink_odometry_t o = {};
+        o.frame_id = MAV_FRAME_LOCAL_FRD;
+        o.child_frame_id = MAV_FRAME_BODY_FRD;
+        o.quality = 80;
+        o.reset_counter = 132;
+        o.q[0] = 1.0f;
+        return o;
+    }
     static std::vector<uint8_t> encode(const mavlink_message_t &msg)
     {
         std::array<uint8_t, MAVLINK_MAX_PACKET_LEN> bytes;
@@ -125,6 +135,111 @@ protected:
         }
     }
 };
+
+TEST_F(MicoVioTest, ConvertsBodyVelocityAndHeadingInTheFixedLocalFrame)
+{
+    mavlink_odometry_t o = localOdometry();
+    o.x = 1.25f;
+    o.y = -2.5f;
+    o.z = std::numeric_limits<float>::quiet_NaN(); // No vertical position observation is used.
+    o.vx = 1.0f;
+    o.vy = -0.5f;
+    o.vz = 2.0f;
+    sender.current_tx_seq = 77;
+    receive(odometryPacket(o));
+    const micoVioHorizontal_t *h;
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    EXPECT_FLOAT_EQ(125.0f, h->northCm);
+    EXPECT_FLOAT_EQ(-250.0f, h->eastCm);
+    EXPECT_FLOAT_EQ(100.0f, h->northVelocityCms);
+    EXPECT_FLOAT_EQ(-50.0f, h->eastVelocityCms);
+    EXPECT_FLOAT_EQ(0.0f, h->yawDeciDegrees);
+    EXPECT_EQ(77, h->sequence);
+    EXPECT_EQ(132, h->resetCounter);
+    EXPECT_EQ(now, h->receivedAtUs);
+
+    o.q[0] = o.q[3] = -0.70f; // +90 yaw, opposite quaternion sign and slightly non-unit.
+    receive(odometryPacket(o));
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    EXPECT_FLOAT_EQ(125.0f, h->northCm);
+    EXPECT_FLOAT_EQ(-250.0f, h->eastCm);
+    EXPECT_NEAR(50.0f, h->northVelocityCms, 0.01f);
+    EXPECT_NEAR(100.0f, h->eastVelocityCms, 0.01f);
+    EXPECT_NEAR(900.0f, h->yawDeciDegrees, 0.01f);
+
+    o.q[3] = -o.q[3]; // -90 yaw
+    receive(odometryPacket(o));
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    EXPECT_NEAR(-900.0f, h->yawDeciDegrees, 0.01f);
+    EXPECT_NEAR(-100.0f, h->eastVelocityCms, 0.01f);
+
+    o.q[0] = 0.9659258f; o.q[2] = 0.2588190f; o.q[3] = 0.0f; // Nose 30 degrees up.
+    o.vx = 0.0f; o.vy = 0.0f; o.vz = 1.0f;
+    receive(odometryPacket(o));
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    EXPECT_NEAR(50.0f, h->northVelocityCms, 0.01f);
+    EXPECT_NEAR(0.0f, h->eastVelocityCms, 0.01f);
+}
+
+TEST_F(MicoVioTest, RejectsInvalidHorizontalDataWithoutSuppressingRawLogging)
+{
+    const micoVioHorizontal_t *h;
+    auto send = [&](const mavlink_odometry_t &o) {
+        receive(odometryPacket(o));
+        return micoVioGetHorizontal(now, &h);
+    };
+    EXPECT_EQ(MICOVIO_HORIZONTAL_NO_DATA, micoVioGetHorizontal(now, &h));
+    mavlink_odometry_t o = localOdometry();
+    o.quality = -1;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_QUALITY, send(o));
+    EXPECT_EQ(-1, h->quality);
+    o.quality = 0;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_QUALITY, send(o));
+    o = localOdometry(); o.child_frame_id = MAV_FRAME_LOCAL_FRD;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_FRAME, send(o));
+    o = localOdometry(); o.frame_id = MAV_FRAME_LOCAL_NED;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_FRAME, send(o));
+    o = localOdometry(); o.q[0] = 0.0f;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_DATA, send(o));
+    o = localOdometry(); o.q[0] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_DATA, send(o));
+    o = localOdometry(); o.q[0] = o.q[2] = 0.7071068f;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_DATA, send(o));
+    o = localOdometry(); o.x = std::numeric_limits<float>::infinity();
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_DATA, send(o));
+    o = localOdometry(); o.vz = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_DATA, send(o));
+    o = localOdometry(); o.vy = std::numeric_limits<float>::max();
+    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_DATA, send(o)); // Finite m/s may overflow cm/s.
+    EXPECT_EQ(10u, recorded.size());
+    EXPECT_EQ(10u, micoVioGetStats()->odometryFrames);
+}
+
+TEST_F(MicoVioTest, SeparatesReferenceResetsAndExpiresEvenAcrossClockWrap)
+{
+    mavlink_odometry_t o = localOdometry();
+    const micoVioHorizontal_t *h;
+    now = std::numeric_limits<timeUs_t>::max() - 10000;
+    receive(odometryPacket(o));
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    o.reset_counter++;
+    receive(odometryPacket(o));
+    EXPECT_EQ(MICOVIO_HORIZONTAL_RESET, micoVioGetHorizontal(now, &h));
+    EXPECT_EQ(o.reset_counter, h->resetCounter);
+    receive(odometryPacket(o));
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    const timeUs_t receivedAt = h->receivedAtUs;
+    now += 249999;
+    EXPECT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    ++now;
+    micoVioUpdate(now);
+    EXPECT_EQ(MICOVIO_HORIZONTAL_STALE, micoVioGetHorizontal(now, &h));
+    EXPECT_EQ(MICOVIO_HORIZONTAL_STALE, micoVioGetHorizontal(receivedAt + 1, &h));
+    receive(odometryPacket(o));
+    EXPECT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+    ASSERT_TRUE(micoVioInit());
+    EXPECT_EQ(MICOVIO_HORIZONTAL_NO_DATA, micoVioGetHorizontal(now, &h));
+}
 
 TEST_F(MicoVioTest, DownwardRangefinderSharesUartAndConsumesEachSampleOnce)
 {

@@ -74,6 +74,9 @@
 
 #include "io/beeper.h"
 #include "io/gps.h"
+#ifdef USE_MICOVIO
+#include "io/micovio.h"
+#endif
 #include "io/serial.h"
 
 #include "pg/pg.h"
@@ -197,6 +200,17 @@ static const blackboxDeltaFieldDefinition_t blackboxMainFields[] = {
     {"loopIteration",-1, UNSIGNED, .Ipredict = PREDICT(0),     .Iencode = ENCODING(UNSIGNED_VB), .Ppredict = PREDICT(INC),           .Pencode = FLIGHT_LOG_FIELD_ENCODING_NULL, CONDITION(ALWAYS)},
     /* Time advances pretty steadily so the P-frame prediction is a straight line */
     {"time",       -1, UNSIGNED, .Ipredict = PREDICT(0),       .Iencode = ENCODING(UNSIGNED_VB), .Ppredict = PREDICT(STRAIGHT_LINE), .Pencode = ENCODING(SIGNED_VB), CONDITION(ALWAYS)},
+#ifdef USE_MICOVIO
+    // One complete TAG8 group after time, even when every optional field following it is disabled.
+    {"vioNorthCm",      -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEastCm",       -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioVelNorthCms",  -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioVelEastCms",   -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioYawDeciDeg",   -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioStatus",       -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioSeq",          -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioReset",        -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+#endif
     {"axisP",       0, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(PID)},
     {"axisP",       1, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(PID)},
     {"axisP",       2, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(PID)},
@@ -374,6 +388,9 @@ typedef struct blackboxMainState_s {
     int16_t imuAttitudeQuaternion3[XYZ_AXIS_COUNT]; // only x,y,z is stored; w is always positive
 #endif
     int16_t debug[DEBUG16_VALUE_COUNT];
+#ifdef USE_MICOVIO
+    int32_t micoVio[8]; // Field order matches the TAG8 group in blackboxMainFields.
+#endif
     int16_t motor[MAX_SUPPORTED_MOTORS];
     int16_t servo[MAX_SUPPORTED_SERVOS];
 #ifdef USE_DSHOT_TELEMETRY
@@ -490,6 +507,11 @@ static bool testBlackboxConditionUncached(flightLogFieldCondition_e condition)
     switch (condition) {
     case CONDITION(ALWAYS):
         return true;
+
+#ifdef USE_MICOVIO
+    case CONDITION(MICOVIO):
+        return micoVioGetStats()->portOpen;
+#endif
 
     case CONDITION(AT_LEAST_MOTORS_1):
     case CONDITION(AT_LEAST_MOTORS_2):
@@ -676,6 +698,12 @@ static void writeIntraframe(void)
     blackboxWriteUnsignedVB(blackboxIteration);
     blackboxWriteUnsignedVB(blackboxCurrent->time);
 
+#ifdef USE_MICOVIO
+    if (testBlackboxCondition(CONDITION(MICOVIO))) {
+        blackboxWriteSignedVBArray(blackboxCurrent->micoVio, ARRAYLEN(blackboxCurrent->micoVio));
+    }
+#endif
+
     if (testBlackboxCondition(CONDITION(PID))) {
         blackboxWriteSignedVBArray(blackboxCurrent->axisPID_P, XYZ_AXIS_COUNT);
         blackboxWriteSignedVBArray(blackboxCurrent->axisPID_I, XYZ_AXIS_COUNT);
@@ -849,6 +877,13 @@ static void writeInterframe(void)
 
     int32_t deltas[8];
     int32_t setpointDeltas[4];
+
+#ifdef USE_MICOVIO
+    if (testBlackboxCondition(CONDITION(MICOVIO))) {
+        arraySubInt32(deltas, blackboxCurrent->micoVio, blackboxLast->micoVio, ARRAYLEN(blackboxCurrent->micoVio));
+        blackboxWriteTag8_8SVB(deltas, ARRAYLEN(blackboxCurrent->micoVio));
+    }
+#endif
 
     if (testBlackboxCondition(CONDITION(PID))) {
         arraySubInt32(deltas, blackboxCurrent->axisPID_P, blackboxLast->axisPID_P, XYZ_AXIS_COUNT);
@@ -1255,6 +1290,32 @@ static void writeGPSFrame(timeUs_t currentTimeUs)
 }
 #endif
 
+#if defined(USE_MICOVIO) && !defined(UNIT_TEST)
+static int32_t blackboxRoundMicoVio(float value)
+{
+    // Both the rounded value and the difference between two samples must fit in a signed VB.
+    return lrintf(constrainf(value, -1e9f, 1e9f));
+}
+
+static void loadMicoVioState(timeUs_t currentTimeUs, int32_t fields[8])
+{
+    const micoVioHorizontal_t *sample;
+    const micoVioHorizontalStatus_e status = micoVioGetHorizontal(currentTimeUs, &sample);
+    if (status == MICOVIO_HORIZONTAL_VALID) {
+        fields[0] = blackboxRoundMicoVio(sample->northCm);
+        fields[1] = blackboxRoundMicoVio(sample->eastCm);
+        fields[2] = blackboxRoundMicoVio(sample->northVelocityCms);
+        fields[3] = blackboxRoundMicoVio(sample->eastVelocityCms);
+        fields[4] = lrintf(sample->yawDeciDegrees);
+    } else {
+        memset(fields, 0, 5 * sizeof(*fields));
+    }
+    fields[5] = status;
+    fields[6] = sample->sequence;
+    fields[7] = sample->resetCounter;
+}
+#endif
+
 /**
  * Fill the current state of the blackbox using values read from the flight controller
  */
@@ -1264,6 +1325,11 @@ static void loadMainState(timeUs_t currentTimeUs)
     blackboxMainState_t *blackboxCurrent = blackboxHistory[0];
 
     blackboxCurrent->time = currentTimeUs;
+#ifdef USE_MICOVIO
+    if (testBlackboxCondition(CONDITION(MICOVIO))) {
+        loadMicoVioState(currentTimeUs, blackboxCurrent->micoVio);
+    }
+#endif
     for (int i = 0; i < XYZ_AXIS_COUNT; i++) {
         blackboxCurrent->axisPID_P[i] = lrintf(pidData[i].P);
         blackboxCurrent->axisPID_I[i] = lrintf(pidData[i].I);
@@ -2256,6 +2322,19 @@ void blackboxUpdate(timeUs_t currentTimeUs)
             }
 
             break;
+#ifdef USE_MICOVIO
+        case BLACKBOX_MODE_BENCH:
+            // A disarmed AUX session lets the pilot move the sensor by hand and
+            // close both SD logs before removing power. Armed logging uses its normal path.
+            if (!ARMING_FLAG(ARMED) && isRxReceivingSignal() && IS_RC_MODE_ACTIVE(BOXBLACKBOX)) {
+                if (blackboxState == BLACKBOX_STATE_STOPPED) {
+                    startInTestMode();
+                }
+            } else {
+                stopInTestMode();
+            }
+            break;
+#endif
         case BLACKBOX_MODE_ALWAYS_ON:
             if (blackboxState==BLACKBOX_STATE_STOPPED) {
                 startInTestMode();

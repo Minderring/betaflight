@@ -19,6 +19,7 @@
  * If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <string.h>
 
 #include "platform.h"
@@ -26,6 +27,8 @@
 #ifdef USE_MICOVIO
 
 #include "blackbox/blackbox_micovio.h"
+#include "common/encoding.h"
+#include "common/maths.h"
 #include "drivers/rangefinder/rangefinder_micovio.h"
 #include "drivers/time.h"
 #include "io/serial.h"
@@ -33,6 +36,7 @@
 
 #define MICOVIO_RX_BUDGET 256
 #define MICOVIO_FRAME_GAP_US 20000 // A full MAVLink frame takes about 3 ms at 921600 baud.
+#define MICOVIO_ODOMETRY_TIMEOUT_US 250000 // Expected report interval is approximately 20 ms.
 
 static serialPort_t *port;
 // These are CPU-side copies, separate from the UART DMA receive buffer.
@@ -45,6 +49,10 @@ static bool haveSequence;
 static uint8_t lastSystemId, lastComponentId, lastSequence;
 static micoVioDistance_t distance;
 static micoVioOdometry_t odometry;
+static micoVioHorizontal_t horizontal;
+static micoVioHorizontalStatus_e horizontalStatus;
+static bool haveHorizontalReference;
+static uint8_t horizontalResetCounter;
 static micoVioStats_t stats;
 
 bool micoVioInit(void)
@@ -58,12 +66,90 @@ bool micoVioInit(void)
     stats = (micoVioStats_t){0};
     distance.info.payloadLength = 0;
     odometry.info.payloadLength = 0;
+    horizontal = (micoVioHorizontal_t){0};
+    horizontalStatus = MICOVIO_HORIZONTAL_NO_DATA;
+    haveHorizontalReference = false;
 
     const serialPortConfig_t *config = findSerialPortConfig(FUNCTION_MICOVIO);
     port = config ? openSerialPort(config->identifier, FUNCTION_MICOVIO, NULL, NULL,
         baudRates[BAUD_921600], MODE_RX, SERIAL_NOT_INVERTED) : NULL;
     stats.portOpen = port != NULL;
     return stats.portOpen;
+}
+
+static bool finiteFloat(float value)
+{
+    // The flight build uses -ffast-math; inspect the binary32 exponent so
+    // NaNs and infinities on the wire are still rejected by optimized builds.
+    return (castFloatBytesToInt(value) & 0x7f800000U) != 0x7f800000U;
+}
+
+static micoVioHorizontalStatus_e updateHorizontal(void)
+{
+    const mavlink_odometry_t *o = &odometry.message;
+    horizontal = (micoVioHorizontal_t) {
+        .receivedAtUs = odometry.info.receivedAtUs,
+        .sequence = odometry.info.sequence,
+        .resetCounter = o->reset_counter,
+        .quality = o->quality,
+    };
+    if (o->frame_id != MAV_FRAME_LOCAL_FRD || o->child_frame_id != MAV_FRAME_BODY_FRD) {
+        return MICOVIO_HORIZONTAL_BAD_FRAME;
+    }
+    if (o->quality <= 0 || o->quality > 100) {
+        return MICOVIO_HORIZONTAL_BAD_QUALITY;
+    }
+    if (!finiteFloat(o->x) || !finiteFloat(o->y) ||
+        !finiteFloat(o->vx) || !finiteFloat(o->vy) || !finiteFloat(o->vz)) {
+        return MICOVIO_HORIZONTAL_BAD_DATA;
+    }
+
+    const float w = o->q[0], x = o->q[1], y = o->q[2], z = o->q[3];
+    const float normSq = w * w + x * x + y * y + z * z;
+    if (!finiteFloat(normSq) || normSq < 0.81f || normSq > 1.21f) { // Unit quaternion, allow modest scale error.
+        return MICOVIO_HORIZONTAL_BAD_DATA;
+    }
+
+    // First two rows of the normalized quaternion's BODY_FRD -> LOCAL_FRD
+    // rotation. The first column is the projection of the nose onto the floor.
+    const float k = 2.0f / normSq;
+    const float northForward = 1.0f - k * (y * y + z * z);
+    const float northRight = k * (x * y - w * z);
+    const float northDown = k * (x * z + w * y);
+    const float eastForward = k * (x * y + w * z);
+    const float eastRight = 1.0f - k * (x * x + z * z);
+    const float eastDown = k * (y * z - w * x);
+    if (northForward * northForward + eastForward * eastForward < 1e-6f) {
+        return MICOVIO_HORIZONTAL_BAD_DATA; // Nose vertical: local heading is undefined.
+    }
+    const float northCm = o->x * 100.0f;
+    const float eastCm = o->y * 100.0f;
+    const float northVelocityCms = (northForward * o->vx + northRight * o->vy + northDown * o->vz) * 100.0f;
+    const float eastVelocityCms = (eastForward * o->vx + eastRight * o->vy + eastDown * o->vz) * 100.0f;
+    if (!finiteFloat(northCm) || !finiteFloat(eastCm) || !finiteFloat(northVelocityCms) || !finiteFloat(eastVelocityCms)) {
+        return MICOVIO_HORIZONTAL_BAD_DATA;
+    }
+
+    const bool referenceChanged = haveHorizontalReference && horizontalResetCounter != o->reset_counter;
+    horizontalResetCounter = o->reset_counter;
+    haveHorizontalReference = true;
+    if (referenceChanged) {
+        return MICOVIO_HORIZONTAL_RESET; // The next sample belongs to the new local reference.
+    }
+    horizontal.northCm = northCm;
+    horizontal.eastCm = eastCm;
+    horizontal.northVelocityCms = northVelocityCms;
+    horizontal.eastVelocityCms = eastVelocityCms;
+    horizontal.yawDeciDegrees = DEGREES_TO_DECIDEGREES(RADIANS_TO_DEGREES(atan2f(eastForward, northForward)));
+    return MICOVIO_HORIZONTAL_VALID;
+}
+
+static void expireHorizontal(timeUs_t now)
+{
+    // Latch the timeout so wrap of the 32-bit FC clock cannot revive a sample.
+    if (horizontalStatus != MICOVIO_HORIZONTAL_NO_DATA && cmpTimeUs(now, horizontal.receivedAtUs) >= MICOVIO_ODOMETRY_TIMEOUT_US) {
+        horizontalStatus = MICOVIO_HORIZONTAL_STALE;
+    }
 }
 
 static void acceptFrame(void)
@@ -106,6 +192,7 @@ static void acceptFrame(void)
     } else {
         mavlink_msg_odometry_decode(&message, &odometry.message);
         odometry.info = info;
+        horizontalStatus = updateHorizontal();
         stats.odometryFrames++;
     }
     blackboxMicoVioLogPacket(info.receivedAtUs, wire, wireLength);
@@ -154,6 +241,7 @@ void micoVioUpdate(timeUs_t currentTimeUs)
     if (!port) {
         return;
     }
+    expireHorizontal(currentTimeUs);
     uint32_t available = serialRxBytesWaiting(port);
     if (!available) {
         if (wireLength && cmpTimeUs(currentTimeUs, lastByteTimeUs) > MICOVIO_FRAME_GAP_US) {
@@ -181,6 +269,13 @@ const micoVioDistance_t *micoVioDistance(void)
 const micoVioOdometry_t *micoVioOdometry(void)
 {
     return odometry.info.payloadLength ? &odometry : NULL;
+}
+
+micoVioHorizontalStatus_e micoVioGetHorizontal(timeUs_t now, const micoVioHorizontal_t **sample)
+{
+    expireHorizontal(now);
+    *sample = &horizontal;
+    return horizontalStatus;
 }
 
 const micoVioStats_t *micoVioGetStats(void)

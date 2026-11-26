@@ -48,6 +48,31 @@ typedef struct {
     mavlink_odometry_t message;
 } micoVioOdometry_t;
 
+// Diagnostic coordinates relative to MicoVIO's own origin. Its fixed local X
+// and Y serve as north and east respectively, with no geographic alignment.
+typedef struct {
+    float northCm;
+    float eastCm;
+    float northVelocityCms;
+    float eastVelocityCms;
+    float yawDeciDegrees; // Signed, clockwise from local X, within +/-1800.
+    timeUs_t receivedAtUs;
+    int8_t quality;
+    uint8_t resetCounter;
+    uint8_t sequence;
+} micoVioHorizontal_t;
+
+// These values are part of the Blackbox log format.
+typedef enum {
+    MICOVIO_HORIZONTAL_NO_DATA = 0,
+    MICOVIO_HORIZONTAL_VALID,
+    MICOVIO_HORIZONTAL_BAD_QUALITY,
+    MICOVIO_HORIZONTAL_BAD_FRAME,
+    MICOVIO_HORIZONTAL_BAD_DATA,
+    MICOVIO_HORIZONTAL_RESET,
+    MICOVIO_HORIZONTAL_STALE,
+} micoVioHorizontalStatus_e;
+
 typedef struct {
     uint32_t distanceFrames;
     uint32_t odometryFrames;
@@ -62,5 +87,7 @@ const micoVioStats_t *micoVioGetStats(void);
 // Latest accepted sample in scheduler context, or NULL before the first sample.
 const micoVioDistance_t *micoVioDistance(void);
 const micoVioOdometry_t *micoVioOdometry(void);
+// Always returns a snapshot pointer; only VALID has usable coordinates.
+micoVioHorizontalStatus_e micoVioGetHorizontal(timeUs_t now, const micoVioHorizontal_t **sample);
 
 #endif // USE_MICOVIO

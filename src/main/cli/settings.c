@@ -239,7 +239,10 @@ static const char * const lookupTableBlackboxDevice[] = {
 };
 
 static const char * const lookupTableBlackboxMode[] = {
-    "NORMAL", "MOTOR_TEST", "ALWAYS"
+    "NORMAL", "MOTOR_TEST", "ALWAYS",
+#ifdef USE_MICOVIO
+    "BENCH",
+#endif
 };
 
 static const char * const lookupTableBlackboxSampleRate[] = {

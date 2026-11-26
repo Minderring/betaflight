@@ -285,6 +285,7 @@ motor_output_unittest_DEFINES := \
 		USE_DSHOT=
 
 micovio_unittest_SRC := \
+		$(USER_DIR)/common/encoding.c \
 		$(USER_DIR)/drivers/rangefinder/rangefinder_micovio.c \
 		$(USER_DIR)/io/micovio.c
 
