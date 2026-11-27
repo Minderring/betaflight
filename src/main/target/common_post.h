@@ -907,8 +907,12 @@ extern struct linker_symbol __fontdata_end;
 #define USE_OSD_NAV_MAP
 #endif
 
-#if defined(USE_POSITION_HOLD) && !(defined(USE_GPS) || defined(USE_OPTICALFLOW))
-#error "USE_POSITION_HOLD requires USE_GPS and/or USE_OPTICALFLOW to be defined"
+#if defined(USE_MICOVIO_POSHOLD) && (!defined(USE_MICOVIO) || !defined(USE_RANGEFINDER) || !defined(USE_ALTITUDE_HOLD) || !defined(USE_POSITION_HOLD) || defined(USE_WING))
+#error "USE_MICOVIO_POSHOLD requires multirotor position hold, altitude hold, rangefinder and MicoVIO"
+#endif
+
+#if defined(USE_POSITION_HOLD) && !(defined(USE_GPS) || defined(USE_OPTICALFLOW) || defined(USE_MICOVIO_POSHOLD))
+#error "USE_POSITION_HOLD requires USE_GPS, USE_OPTICALFLOW or USE_MICOVIO_POSHOLD"
 #endif
 
 #if !defined(ENABLE_TELEMETRY_MAVLINK_MISSION)

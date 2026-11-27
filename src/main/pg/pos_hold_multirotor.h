@@ -23,6 +23,7 @@
 
 #ifndef USE_WING
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "pg/pg.h"
@@ -30,7 +31,10 @@
 typedef enum {
     POSHOLD_SOURCE_AUTO = 0,
     POSHOLD_SOURCE_GPS_ONLY,
-    POSHOLD_SOURCE_OPTICALFLOW_ONLY
+    POSHOLD_SOURCE_OPTICALFLOW_ONLY,
+#ifdef USE_MICOVIO_POSHOLD
+    POSHOLD_SOURCE_MICOVIO,
+#endif
 } posHoldSource_e;
 
 typedef struct posHoldConfig_s {
@@ -41,5 +45,9 @@ typedef struct posHoldConfig_s {
 } posHoldConfig_t;
 
 PG_DECLARE(posHoldConfig_t, posHoldConfig);
+
+#ifdef USE_MICOVIO_POSHOLD
+bool posHoldUsesMicoVio(void);
+#endif
 
 #endif // !USE_WING

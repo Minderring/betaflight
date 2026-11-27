@@ -104,10 +104,10 @@ protected:
         mavlink_msg_distance_sensor_encode_status(42, 191, &sender, &msg, &d);
         return encode(msg);
     }
-    std::vector<uint8_t> odometryPacket(const mavlink_odometry_t &o)
+    std::vector<uint8_t> odometryPacket(const mavlink_odometry_t &o, uint8_t componentId = 191)
     {
         mavlink_message_t msg;
-        mavlink_msg_odometry_encode_status(42, 191, &sender, &msg, &o);
+        mavlink_msg_odometry_encode_status(42, componentId, &sender, &msg, &o);
         return encode(msg);
     }
     static mavlink_odometry_t localOdometry()
@@ -239,6 +239,54 @@ TEST_F(MicoVioTest, SeparatesReferenceResetsAndExpiresEvenAcrossClockWrap)
     EXPECT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
     ASSERT_TRUE(micoVioInit());
     EXPECT_EQ(MICOVIO_HORIZONTAL_NO_DATA, micoVioGetHorizontal(now, &h));
+}
+
+TEST_F(MicoVioTest, PreservesDiscontinuitiesAcrossControlTicks)
+{
+    auto o = localOdometry();
+    uint8_t componentId = 191;
+    const micoVioHorizontal_t *h;
+    auto receiveFrame = [&] { receive(odometryPacket(o, componentId)); };
+    auto validEpoch = [&] {
+        ++o.time_usec;
+        receiveFrame();
+        EXPECT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
+        return h->referenceEpoch;
+    };
+
+    o.time_usec = 1000000;
+    uint32_t epoch = validEpoch();
+    o.time_usec += 20000;
+    EXPECT_EQ(epoch, validEpoch());
+
+    // The 100 Hz controller never polled the intervening invalid sample.
+    o.quality = 0;
+    receiveFrame();
+    o.quality = 80;
+    EXPECT_EQ(++epoch, validEpoch());
+    o.reset_counter++;
+    receiveFrame();
+    EXPECT_EQ(++epoch, validEpoch());
+
+    now += 250000;
+    EXPECT_EQ(++epoch, validEpoch());
+    // The UART stays busy, but the VIO keeps sending the very same measurement.
+    for (unsigned i = 0; i < 15; ++i) {
+        now += 20000;
+        receiveFrame();
+    }
+    EXPECT_EQ(MICOVIO_HORIZONTAL_STALE, micoVioGetHorizontal(now, &h));
+    EXPECT_EQ(++epoch, validEpoch());
+    ++componentId;
+    receiveFrame();
+    EXPECT_EQ(MICOVIO_HORIZONTAL_RESET, micoVioGetHorizontal(now, &h));
+    EXPECT_EQ(++epoch, validEpoch());
+    o.time_usec = 20000;
+    receiveFrame();
+    EXPECT_EQ(MICOVIO_HORIZONTAL_RESET, micoVioGetHorizontal(now, &h));
+    EXPECT_EQ(++epoch, validEpoch());
+    ASSERT_TRUE(micoVioInit());
+    EXPECT_EQ(++epoch, validEpoch());
 }
 
 TEST_F(MicoVioTest, DownwardRangefinderSharesUartAndConsumesEachSampleOnce)

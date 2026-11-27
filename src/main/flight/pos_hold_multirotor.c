@@ -36,6 +36,12 @@
 #include "flight/position_estimator.h"
 #include "rx/rx.h"
 
+#ifdef USE_MICOVIO_POSHOLD
+#include "drivers/time.h"
+#include "fc/rc_modes.h"
+#include "io/micovio.h"
+#endif
+
 #include "pg/pos_hold.h"
 #include "pos_hold.h"
 
@@ -44,6 +50,10 @@ typedef struct posHoldState_s {
     bool isControlOk;
     bool areSensorsOk;
     float deadband;
+#ifdef USE_MICOVIO_POSHOLD
+    bool usingMicoVio;
+    uint32_t referenceEpoch;
+#endif
 } posHoldState_t;
 
 static posHoldState_t posHold;
@@ -53,14 +63,12 @@ void posHoldInit(void)
     posHold.deadband = posHoldConfig()->deadband * 0.01f;
 }
 
-static void posHoldCheckSticks(void)
+static bool posHoldSticksActive(void)
 {
     if (failsafeIsActive()) {
-        setSticksActiveStatus(false);
-        return;
+        return false;
     }
-    const bool sticksDeflected = (getRcDeflectionAbs(FD_ROLL) > posHold.deadband) || (getRcDeflectionAbs(FD_PITCH) > posHold.deadband);
-    setSticksActiveStatus(sticksDeflected);
+    return (getRcDeflectionAbs(FD_ROLL) > posHold.deadband) || (getRcDeflectionAbs(FD_PITCH) > posHold.deadband);
 }
 
 static bool sensorsOk(void)
@@ -84,8 +92,85 @@ static bool sensorsOk(void)
     }
 }
 
-void updatePosHold(timeUs_t currentTimeUs) {
+static void clearPositionAngles(void)
+{
+    for (unsigned i = 0; i < RP_AXIS_COUNT; i++) {
+        autopilotAngle[i] = 0.0f;
+    }
+}
+
+#ifdef USE_MICOVIO_POSHOLD
+static void releaseMicoVioAngles(void)
+{
+    clearPositionAngles();
+    // Keep the recorded earth-frame effort and body targets consistent with
+    // the actual handback. Status -1 identifies unavailable/inactive output.
+    for (unsigned i = 0; i < 6; i++) {
+        DEBUG_SET(DEBUG_AUTOPILOT_STOP, i, 0);
+    }
+    DEBUG_SET(DEBUG_AUTOPILOT_STOP, 6, -1);
+    DEBUG_SET(DEBUG_AUTOPILOT_STOP, 7, -1);
+}
+
+static bool useMicoVio(void)
+{
+    return posHoldUsesMicoVio() && !FLIGHT_MODE(AUTOPILOT_MODE | GPS_RESCUE_MODE);
+}
+
+static bool micoVioReady(timeUs_t now, const micoVioHorizontal_t **sample)
+{
+    return micoVioGetHorizontal(now, sample) == MICOVIO_HORIZONTAL_VALID && posHoldVioAltitudeReady();
+}
+
+static void updateMicoVioHold(timeUs_t now)
+{
+    const micoVioHorizontal_t *sample;
+    const bool wasReady = posHold.usingMicoVio && posHold.areSensorsOk;
+    posHold.isEnabled = true;
+    posHold.usingMicoVio = true;
+    posHold.areSensorsOk = micoVioReady(now, &sample);
+    posHold.isControlOk = false;
+    if (posHold.areSensorsOk) {
+        // Only horizontal coordinates enter the control law. Their local
+        // axes are stored in the E,N order used by Betaflight's XY loops.
+        const positionEstimate3d_t est = {
+            .position.v = { [ENU_E] = sample->eastCm, [ENU_N] = sample->northCm },
+            .velocity.v = { [ENU_E] = sample->eastVelocityCms, [ENU_N] = sample->northVelocityCms },
+            .isValidXY = true,
+        };
+        const bool reanchor = !wasReady || posHold.referenceEpoch != sample->referenceEpoch;
+        posHold.referenceEpoch = sample->referenceEpoch;
+        posHold.isControlOk = positionControlLocal(&est, sample->yawDeciDegrees, reanchor, posHoldSticksActive());
+    }
+    if (!posHold.isControlOk) {
+        releaseMicoVioAngles();
+    }
+}
+
+void posHoldVioModeExited(void)
+{
+    if (posHold.usingMicoVio) {
+        releaseMicoVioAngles();
+        setSticksActiveStatus(false);
+        posHold.isEnabled = false;
+        posHold.isControlOk = false;
+        posHold.areSensorsOk = false;
+        posHold.usingMicoVio = false;
+    }
+}
+#endif
+
+void updatePosHold(timeUs_t currentTimeUs)
+{
+#ifdef USE_MICOVIO_POSHOLD
+    if (FLIGHT_MODE(POS_HOLD_MODE) && useMicoVio()) {
+        updateMicoVioHold(currentTimeUs);
+        return;
+    }
+    posHoldVioModeExited();
+#else
     UNUSED(currentTimeUs);
+#endif
     if (FLIGHT_MODE(POS_HOLD_MODE) || FLIGHT_MODE(GPS_RESCUE_MODE)) {
         if (!posHold.isEnabled) {
             resetPositionControl(POSHOLD_TASK_RATE_HZ);
@@ -100,7 +185,7 @@ void updatePosHold(timeUs_t currentTimeUs) {
     }
 
     if (posHold.isEnabled) {
-        posHoldCheckSticks();
+        setSticksActiveStatus(posHoldSticksActive());
         const bool sensorsWereOk = posHold.areSensorsOk;
         posHold.areSensorsOk = sensorsOk();
         if (posHold.areSensorsOk) {
@@ -113,25 +198,41 @@ void updatePosHold(timeUs_t currentTimeUs) {
             }
             posHold.isControlOk = positionControl();
         } else {
-            for (unsigned i = 0; i < RP_AXIS_COUNT; i++) {
-                autopilotAngle[i] = 0.0f;
-            }
+            clearPositionAngles();
         }
     }
 }
 
 bool isAutopilotInControl(void)
 {
+#ifdef USE_MICOVIO_POSHOLD
+    // RX may switch between manual POSHOLD and a mission between XY ticks.
+    if (FLIGHT_MODE(POS_HOLD_MODE) && posHold.usingMicoVio != useMicoVio()) {
+        return false;
+    }
+#endif
     return posHold.isEnabled && posHold.isControlOk && posHold.areSensorsOk;
 }
 
 bool posHoldFailure(void) {
+#ifdef USE_MICOVIO_POSHOLD
+    if (useMicoVio() && !FLIGHT_MODE(POS_HOLD_MODE) && IS_RC_MODE_ACTIVE(BOXPOSHOLD)
+        && ARMING_FLAG(ARMED) && wasThrottleRaised()) {
+        return !posHoldReady();
+    }
+#endif
     return FLIGHT_MODE(POS_HOLD_MODE) && (!posHold.isControlOk || !posHold.areSensorsOk);
 }
 
 // Pre-engagement readiness: the entry conditions alone, without the
 // control-failure checks in posHoldFailure() that only apply once engaged.
 bool posHoldReady(void) {
+#ifdef USE_MICOVIO_POSHOLD
+    if (useMicoVio()) {
+        const micoVioHorizontal_t *sample;
+        return micoVioReady(micros(), &sample);
+    }
+#endif
     return sensorsOk();
 }
 

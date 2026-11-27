@@ -90,6 +90,9 @@
 
 #include "pg/rx.h"
 #include "pg/motor.h"
+#ifdef USE_MICOVIO_POSHOLD
+#include "pg/pos_hold.h"
+#endif
 
 #include "rx/rx.h"
 #include "rx/rc_stats.h"
@@ -612,7 +615,15 @@ void tasksInit(void)
 #endif
 
 #ifdef USE_POSITION_HOLD
-    setTaskEnabled(TASK_POSHOLD, featureIsEnabled(FEATURE_GPS) || sensors(SENSOR_OPTICALFLOW));
+    bool enablePosHold = featureIsEnabled(FEATURE_GPS) || sensors(SENSOR_OPTICALFLOW);
+#ifdef USE_MICOVIO_POSHOLD
+    if (posHoldUsesMicoVio()) {
+        // An optical-flow driver can override the task period during detection.
+        rescheduleTask(TASK_POSHOLD, TASK_PERIOD_HZ(POSHOLD_TASK_RATE_HZ));
+        enablePosHold = enablePosHold || micoVioGetStats()->portOpen;
+    }
+#endif
+    setTaskEnabled(TASK_POSHOLD, enablePosHold);
 #endif
 
 #ifdef USE_MAG

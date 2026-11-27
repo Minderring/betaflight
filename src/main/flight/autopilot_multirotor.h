@@ -35,6 +35,10 @@ void resetAltitudeControl(void);
 void setSticksActiveStatus(bool areSticksActive);
 void resetPositionControl(unsigned taskRateHz);
 bool positionControl(void);
+#ifdef USE_MICOVIO_POSHOLD
+struct positionEstimate3d_s;
+bool positionControlLocal(const struct positionEstimate3d_s *est, float headingDeciDegrees, bool reset, bool sticksActive);
+#endif
 void altitudeControl(float targetAltitudeCm, float taskIntervalS, float targetAltitudeVelCmS, float velLimitCmS);
 void moveTargetLocation(const vector2_t *stepEF, unsigned taskRateHz, bool forceAbortNav);// for nav modes to update the target position
 void pitchForwardOverride(bool request);

@@ -51,6 +51,7 @@ static micoVioDistance_t distance;
 static micoVioOdometry_t odometry;
 static micoVioHorizontal_t horizontal;
 static micoVioHorizontalStatus_e horizontalStatus;
+static uint32_t horizontalEpoch;
 static bool haveHorizontalReference;
 static uint8_t horizontalResetCounter;
 static micoVioStats_t stats;
@@ -84,7 +85,7 @@ static bool finiteFloat(float value)
     return (castFloatBytesToInt(value) & 0x7f800000U) != 0x7f800000U;
 }
 
-static micoVioHorizontalStatus_e updateHorizontal(void)
+static micoVioHorizontalStatus_e updateHorizontal(bool sourceChanged)
 {
     const mavlink_odometry_t *o = &odometry.message;
     horizontal = (micoVioHorizontal_t) {
@@ -130,7 +131,7 @@ static micoVioHorizontalStatus_e updateHorizontal(void)
         return MICOVIO_HORIZONTAL_BAD_DATA;
     }
 
-    const bool referenceChanged = haveHorizontalReference && horizontalResetCounter != o->reset_counter;
+    const bool referenceChanged = sourceChanged || (haveHorizontalReference && horizontalResetCounter != o->reset_counter);
     horizontalResetCounter = o->reset_counter;
     haveHorizontalReference = true;
     if (referenceChanged) {
@@ -190,9 +191,30 @@ static void acceptFrame(void)
         micoVioRangefinderReceive(&distance.message, info.receivedAtUs);
 #endif
     } else {
+        const bool senderChanged = odometry.info.payloadLength &&
+            (info.systemId != odometry.info.systemId || info.componentId != odometry.info.componentId);
+        const uint64_t previousSensorTime = odometry.info.payloadLength ? odometry.message.time_usec : 0;
+        const uint8_t previousReset = odometry.message.reset_counter;
+        const timeUs_t previousObservationUs = horizontal.receivedAtUs;
         mavlink_msg_odometry_decode(&message, &odometry.message);
         odometry.info = info;
-        horizontalStatus = updateHorizontal();
+        const uint64_t sensorTime = odometry.message.time_usec;
+        const bool clockRestarted = sensorTime && sensorTime < previousSensorTime;
+        expireHorizontal(info.receivedAtUs);
+        micoVioHorizontalStatus_e status = updateHorizontal(senderChanged || clockRestarted);
+        // Retransmitting one stamped observation cannot keep a frozen pose fresh.
+        if (!senderChanged && sensorTime && sensorTime == previousSensorTime && previousReset == odometry.message.reset_counter) {
+            horizontal.receivedAtUs = previousObservationUs;
+            if (status == MICOVIO_HORIZONTAL_VALID && (horizontalStatus == MICOVIO_HORIZONTAL_STALE ||
+                info.receivedAtUs - previousObservationUs >= MICOVIO_ODOMETRY_TIMEOUT_US)) {
+                status = MICOVIO_HORIZONTAL_STALE;
+            }
+        }
+        if (status == MICOVIO_HORIZONTAL_VALID && horizontalStatus != MICOVIO_HORIZONTAL_VALID) {
+            ++horizontalEpoch;
+        }
+        horizontal.referenceEpoch = horizontalEpoch;
+        horizontalStatus = status;
         stats.odometryFrames++;
     }
     blackboxMicoVioLogPacket(info.receivedAtUs, wire, wireLength);

@@ -183,6 +183,15 @@ bool isAltitudeAvailable(void)
     return positionEstimatorIsValidZ();
 }
 
+#ifdef USE_MICOVIO_POSHOLD
+bool posHoldVioAltitudeReady(void)
+{
+    return positionConfig()->altitude_source == ALTITUDE_SOURCE_RANGEFINDER_ONLY
+        && detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO
+        && isAltitudeAvailable();
+}
+#endif
+
 int32_t getEstimatedAltitudeCm(void)
 {
     return lrintf(displayAltitudeCm);

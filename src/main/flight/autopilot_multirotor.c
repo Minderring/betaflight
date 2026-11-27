@@ -71,13 +71,10 @@
 // 7 - anchorOff * 10, +1 while the buildup clamp engages
 
 // DEBUG_AUTOPILOT_STOP
-// 0 - distance from position-hold target (cm)
-// 1 - horizontal speed (cm/s)
-// 2 - sticks active
-// 3 - nav active
-// 4 - position held
-// 6 - Roll angle command * 100
-// 7 - Pitch angle command * 100
+// 0,1 - east, north velocity error (cm/s)
+// 2,3 - east, north correction (degrees * 10)
+// 4,5 - body roll, pitch targets (degrees * 10)
+// 6,7 - controller status (as in DEBUG_AUTOPILOT_PID); -1 on VIO handback
 
 #ifndef POSHOLD_TASK_RATE_HZ
 #define POSHOLD_TASK_RATE_HZ 100
@@ -364,9 +361,9 @@ void altitudeControl(float targetAltitudeCm, float taskIntervalS, float targetAl
     DEBUG_SET(DEBUG_AUTOPILOT_ALTITUDE, 7, lrintf(altitudeF)); // feedforward
 }
 
-static void updatePositionHoldTarget(void)
+static void updatePositionHoldTarget(const positionEstimate3d_t *est)
 {
-    const vector2_t *currentPos = (const vector2_t *)&positionEstimatorGetEstimate()->position.v;
+    const vector2_t *currentPos = (const vector2_t *)&est->position.v;
     targetPosition       = *currentPos;
     posHoldStartPosition = *currentPos;
 }
@@ -410,9 +407,9 @@ void autopilotSetNavHeadingOverride(bool valid, float headingDeg)
     apNavHeadingOverrideDeg = headingDeg;
 }
 
-static inline float calculateSanityCheckDistance(void)
+static inline float calculateSanityCheckDistance(const positionEstimate3d_t *est)
 {
-    const float speedCmS = vector2Norm((const vector2_t *)&positionEstimatorGetEstimate()->velocity.v);
+    const float speedCmS = vector2Norm((const vector2_t *)&est->velocity.v);
     return fmaxf(SANITY_CHECK_DISTANCE, speedCmS * 2.0f); // 20m floor, scales up past 10 m/s
 }
 
@@ -439,9 +436,9 @@ static void setBrakingMode(void)
     }
 }
 
-void initPositionHold(void)
+static void initPositionHoldAt(const positionEstimate3d_t *est)
 {
-    updatePositionHoldTarget();
+    updatePositionHoldTarget(est);
     resetDistanceError();
     setBrakingMode(); // arrest entry speed only when starting fast
     targetVelocity.v[EF_EAST]  = 0.0f;
@@ -453,18 +450,28 @@ void initPositionHold(void)
     // nb: we do not reset the distanceError integral, to hold its opposition to wind between quick stick inputs
 }
 
+void initPositionHold(void)
+{
+    initPositionHoldAt(positionEstimatorGetEstimate());
+}
+
 // Re-anchor the hold at the craft's current position — what a pilot cycling
 // the mode switch achieves, callable from recovery paths (sensor dropout
 // recovery, the one-shot sanity retry). Enters through the normal braking
 // capture so any speed the craft picked up meanwhile is arrested first, and
 // the fence is re-sized to the current ground speed.
-void positionControlReanchor(void)
+static void reanchorPositionControlAt(const positionEstimate3d_t *est)
 {
-    initPositionHold();
-    ap.sanityCheckDistance = calculateSanityCheckDistance();
+    initPositionHoldAt(est);
+    ap.sanityCheckDistance = calculateSanityCheckDistance(est);
     ap.sanityViolationS = 0.0f;
     ap.violationFreeS = 0.0f;
     ap.derivativeStale = false;
+}
+
+void positionControlReanchor(void)
+{
+    reanchorPositionControlAt(positionEstimatorGetEstimate());
 }
 
 static void initNavMode(void)
@@ -479,9 +486,8 @@ static void initNavMode(void)
     ap.isPosHoldBraking = false;
 }
 
-void resetPositionControl(unsigned taskRateHz)
+static void resetPositionControlAt(const positionEstimate3d_t *est)
 {
-    UNUSED(taskRateHz);
     abortNavRequested = false;
     forcePitchForward = false;
     forceLevelPark = false;
@@ -491,18 +497,30 @@ void resetPositionControl(unsigned taskRateHz)
     disableYawControl();
     apYawCourseValid = false;
     wasAngleSaturated = false;
-    // Initialise the nav system
-    positionEstimatorEnableXY(true);
-    positionNavReset();
     wasNavActive = false; // will be enabled as required
-    ap.sanityCheckDistance = calculateSanityCheckDistance(); // Set an initial sanity check distance
+#ifdef USE_MICOVIO_POSHOLD
+    // Both directions of a source change start with the new frame's speed
+    // and clean filter state. No trim, derivative or anchor crosses frames.
+    initPidLpfs();
+    ap.speedXY = vector2Norm((const vector2_t *)&est->velocity.v);
+    ap.speedTrendCmS = ap.speedXY;
+#endif
+    ap.sanityCheckDistance = calculateSanityCheckDistance(est); // Set an initial sanity check distance
     ap.sanityViolationS = 0.0f;
     ap.violationFreeS = 0.0f;
     ap.sanityRetryUsed = false;
     ap.derivativeStale = false;
-    initPositionHold(); // sets target location, resets distance error, enables start mode
-    previousVelocity = *(const vector2_t *)&positionEstimatorGetEstimate()->velocity.v; // for smooth A in any mode
+    initPositionHoldAt(est); // sets target location, resets distance error, enables start mode
+    previousVelocity = *(const vector2_t *)&est->velocity.v; // for smooth A in any mode
     resetDistanceErrorIntegral();
+}
+
+void resetPositionControl(unsigned taskRateHz)
+{
+    UNUSED(taskRateHz);
+    positionEstimatorEnableXY(true);
+    positionNavReset();
+    resetPositionControlAt(positionEstimatorGetEstimate());
 }
 
 void handlepositionControlFailure(void)
@@ -518,12 +536,18 @@ void handlepositionControlFailure(void)
 // A sanity-fence violation has outlived the persistence window: spend the
 // one-shot retry if it is available (re-anchor and carry on), otherwise level
 // out and fail the hold.
-static bool sanityViolationExpired(void)
+static bool sanityViolationExpired(const positionEstimate3d_t *est, bool vioFrame)
 {
     if (!ap.sanityRetryUsed) {
+        if (!vioFrame) {
+            reanchorPositionControlAt(est);
+        } else {
+            // A persistent local-frame jump can change the axes as well as
+            // the origin. Rebuild the hold and drop the old lean this tick.
+            resetPositionControlAt(est);
+        }
         ap.sanityRetryUsed = true;
-        positionControlReanchor();
-        return true;
+        return !vioFrame;
     }
     disableYawControl();
     autopilotAngle[AI_ROLL]  = 0.0f; // Level out
@@ -536,7 +560,7 @@ static bool sanityViolationExpired(void)
 // from body to earth frame. Stick feedforward becomes the target-acceleration
 // driver for the F term. The anchor-off virtual-distance path turns this
 // target velocity into P/I, so there is no targetPosition integration here.
-void sticksSetTargetVelocity(void)
+static void sticksSetTargetVelocity(float headingRad)
 {
     // full stick maps to maxVelocity; the rates can change between flights, so scale per loop
     const float velocityGainPitch = autopilotConfig()->maxVelocity / getMaxRcRate(PITCH);
@@ -545,7 +569,6 @@ void sticksSetTargetVelocity(void)
     const float stickPitch = getSetpointRate(PITCH) * velocityGainPitch;
     const float stickRoll  = getSetpointRate(ROLL)  * velocityGainRoll;
 
-    const float headingRad = DECIDEGREES_TO_RADIANS(attitude.values.yaw);
     const float cosYaw = cosf(headingRad);
     const float sinYaw = sinf(headingRad);
 
@@ -679,10 +702,8 @@ static void updateYawControl(float dt, const positionEstimate3d_t *est)
     apYawActive = true;
 }
 
-bool positionControl(void)
+static bool runPositionControl(const positionEstimate3d_t *est, float headingRad, bool vioFrame)
 {
-
-    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
     const timeDelta_t posholdDtUs = getTaskDeltaTimeUs(TASK_SELF);
     const float dt = (posholdDtUs > 0) ? (posholdDtUs * 1e-6f) : HZ_TO_INTERVAL(POSHOLD_TASK_RATE_HZ);
 
@@ -722,8 +743,11 @@ bool positionControl(void)
     vector2_t pidA               = { { 0 } };
     vector2_t pidF               = { { 0 } };
     // Update navigation status
-    positionNavUpdate(dt, est);
-    ap.navActive = positionNavHasActiveTarget() && !positionNavTargetReached();
+    ap.navActive = false;
+    if (!vioFrame) {
+        positionNavUpdate(dt, est);
+        ap.navActive = positionNavHasActiveTarget() && !positionNavTargetReached();
+    }
 
     // Horizontal ground speed and its ~0.5 s trend, used by the braking stop
     // detector and the braking-phase sanity fence. "Slowing" is speed below its
@@ -760,17 +784,17 @@ bool positionControl(void)
     } else {
         // Control mode should be position hold
         if (!isPositionHeld) {
-            initPositionHold();
-            ap.sanityCheckDistance = calculateSanityCheckDistance();
+            initPositionHoldAt(est);
+            ap.sanityCheckDistance = calculateSanityCheckDistance(est);
             isPositionHeld = true;
         }
         if (ap.sticksActive) {
             if (!ap.wasSticksActive) {
                 resetDistanceError();
-                ap.sanityCheckDistance = calculateSanityCheckDistance();
+                ap.sanityCheckDistance = calculateSanityCheckDistance(est);
                 ap.isPosHoldBraking = false; // pilot is commanding, don't brake
             }
-            sticksSetTargetVelocity();
+            sticksSetTargetVelocity(headingRad);
             posHoldStartPosition = currentPosition; // pilot may fly far; keep the fence with the craft
             ap.anchor = ANCHOR_OFF;  // fly the commanded velocity via the virtual distance error
             ap.iPolicy = I_FREEZE;   // retain the integral, do not wind it up while manoeuvring
@@ -783,8 +807,8 @@ bool positionControl(void)
             if (ap.wasSticksActive) {
                 // Sticks just released: capture the current point and decide
                 // whether to brake, based on the speed being carried.
-                updatePositionHoldTarget();
-                ap.sanityCheckDistance = calculateSanityCheckDistance();
+                updatePositionHoldTarget(est);
+                ap.sanityCheckDistance = calculateSanityCheckDistance(est);
                 setBrakingMode();
             }
             if (ap.isPosHoldBraking) {
@@ -801,7 +825,7 @@ bool positionControl(void)
                 const bool stopped  = ap.speedXY < (float)autopilotConfig()->stopThreshold;
                 const bool timedOut = ap.brakingTimer >= (unsigned)POSHOLD_TASK_RATE_HZ;
                 if (stopped || timedOut || reversed) {
-                    updatePositionHoldTarget(); // capture the stopped point as the hold target
+                    updatePositionHoldTarget(est); // capture the stopped point as the hold target
                     ap.isPosHoldBraking = false;
                     ap.brakingTimer = 0;
                 } else {
@@ -828,7 +852,7 @@ bool positionControl(void)
                             ap.violationFreeS = 0.0f;
                             ap.sanityViolationS += dt;
                             if (ap.sanityViolationS > SANITY_VIOLATION_LATCH_S) {
-                                return sanityViolationExpired();
+                                return sanityViolationExpired(est, vioFrame);
                             }
                         }
                     } else {
@@ -855,13 +879,15 @@ bool positionControl(void)
                     ap.violationFreeS = 0.0f;
                     ap.sanityViolationS += dt;
                     if (ap.sanityViolationS > SANITY_VIOLATION_LATCH_S) {
-                        return sanityViolationExpired();
+                        return sanityViolationExpired(est, vioFrame);
                     }
                     // The A-term history is now stale; mark it so the resume
                     // loop re-baselines instead of differentiating across the
                     // frozen window (one spurious spike against old velocity)
                     ap.derivativeStale = true;
-                    return true; // brief excursion: hold the previous command
+                    // A large jump in a local VIO track can indicate a changed
+                    // origin. Give the pilot ANGLE control during that window.
+                    return !vioFrame; // the geographic path holds its previous command
                 } else {
                     ap.sanityViolationS = 0.0f;
                     ap.violationFreeS += dt;
@@ -977,7 +1003,6 @@ bool positionControl(void)
     }
 
     // Rotation from Earth Frame to Body Frame
-    const float headingRad = DECIDEGREES_TO_RADIANS(attitude.values.yaw);
     vector2_t headingV;
     vector2_t angleV;
 
@@ -1031,6 +1056,22 @@ bool positionControl(void)
 
     return true;
 }
+
+bool positionControl(void)
+{
+    return runPositionControl(positionEstimatorGetEstimate(), DECIDEGREES_TO_RADIANS(attitude.values.yaw), false);
+}
+
+#ifdef USE_MICOVIO_POSHOLD
+bool positionControlLocal(const positionEstimate3d_t *est, float headingDeciDegrees, bool reset, bool sticksActive)
+{
+    if (reset) {
+        resetPositionControlAt(est);
+    }
+    setSticksActiveStatus(sticksActive);
+    return runPositionControl(est, DECIDEGREES_TO_RADIANS(headingDeciDegrees), true);
+}
+#endif
 
 bool isBelowLandingAltitude(void)
 {

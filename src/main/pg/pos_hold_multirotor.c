@@ -36,10 +36,24 @@ PG_REGISTER_WITH_RESET_TEMPLATE(posHoldConfig_t, posHoldConfig, PG_POSHOLD_CONFI
 
 PG_RESET_TEMPLATE(posHoldConfig_t, posHoldConfig,
     .deadband = 5,
+#ifdef USE_MICOVIO_POSHOLD
+    .positionSource = POSHOLD_SOURCE_MICOVIO,
+#else
     .positionSource = POSHOLD_SOURCE_AUTO,
+#endif
     .opticalflowQualityMin = 30,
     .opticalflowMaxRange = 400,
 );
+
+#ifdef USE_MICOVIO_POSHOLD
+bool posHoldUsesMicoVio(void)
+{
+    // Previously saved board configurations have AUTO. Both selections use
+    // the VIO reference exclusively while flying a local position hold.
+    const uint8_t source = posHoldConfig()->positionSource;
+    return source == POSHOLD_SOURCE_AUTO || source == POSHOLD_SOURCE_MICOVIO;
+}
+#endif
 #endif
 
 #endif // !USE_WING

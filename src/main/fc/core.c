@@ -100,6 +100,9 @@
 #include "pg/motor.h"
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
+#ifdef USE_MICOVIO_POSHOLD
+#include "pg/pos_hold.h"
+#endif
 #include "pg/rx.h"
 
 #include "rx/rc_stats.h"
@@ -1039,6 +1042,19 @@ void processRxModes(timeUs_t currentTimeUs)
         processRcAdjustments(currentControlRateProfile);
     }
 
+#ifdef USE_ALTITUDE_HOLD
+    bool pilotWantsAltHold = IS_RC_MODE_ACTIVE(BOXALTHOLD);
+#endif
+#ifdef USE_POSITION_HOLD
+    bool pilotWantsPosHold = IS_RC_MODE_ACTIVE(BOXPOSHOLD);
+#endif
+#ifdef USE_MICOVIO_POSHOLD
+    const bool vioHoldRequested = pilotWantsPosHold && posHoldUsesMicoVio() && ARMING_FLAG(ARMED) && wasThrottleRaised();
+    if (vioHoldRequested) {
+        pilotWantsAltHold = posHoldVioAltitudeReady();
+    }
+#endif
+
     bool canUseHorizonMode = true;
     if ((IS_RC_MODE_ACTIVE(BOXANGLE)
         || failsafeIsActive()
@@ -1047,6 +1063,9 @@ void processRxModes(timeUs_t currentTimeUs)
 #endif
 #ifdef USE_POSITION_HOLD
         || FLIGHT_MODE(POS_HOLD_MODE)
+#endif
+#ifdef USE_MICOVIO_POSHOLD
+        || vioHoldRequested // retain self-level and pilot stick control if either sensor becomes unavailable
 #endif
         ) && (sensors(SENSOR_ACC))) {
         // bumpless transfer to Level mode
@@ -1169,7 +1188,7 @@ void processRxModes(timeUs_t currentTimeUs)
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         // and either the alt_hold switch is activated, or are in failsafe landing mode,
         // or an autopilot mission needs altitude control, or a switch-rescue fallback descent
-        && (IS_RC_MODE_ACTIVE(BOXALTHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE) || flightPlanNavIsRescueDescentActive())
+        && (pilotWantsAltHold || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE) || flightPlanNavIsRescueDescentActive())
         // and we have Acc for self-levelling
         && sensors(SENSOR_ACC)
         // and we have altitude data
@@ -1189,13 +1208,18 @@ void processRxModes(timeUs_t currentTimeUs)
 #endif
 
 #ifdef USE_POSITION_HOLD
+#ifdef USE_MICOVIO_POSHOLD
+    if (vioHoldRequested) {
+        pilotWantsPosHold = posHoldReady();
+    }
+#endif
     // only if armed; can coexist with altitude hold
     if (ARMING_FLAG(ARMED)
         // and not in GPS_RESCUE_MODE, to give it priority over Position Hold
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         // and either the pos_hold switch is activated, or are in failsafe landing mode,
         // or an autopilot mission needs the position controller
-        && (IS_RC_MODE_ACTIVE(BOXPOSHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
+        && (pilotWantsPosHold || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
         // and we have Acc for self-levelling
         && sensors(SENSOR_ACC)
         // but not until throttle is raised
@@ -1206,6 +1230,12 @@ void processRxModes(timeUs_t currentTimeUs)
     } else {
         DISABLE_FLIGHT_MODE(POS_HOLD_MODE);
     }
+#ifdef USE_MICOVIO_POSHOLD
+    if (!FLIGHT_MODE(POS_HOLD_MODE) || FLIGHT_MODE(AUTOPILOT_MODE | GPS_RESCUE_MODE)) {
+        // A switch to a GPS mission can keep POS_HOLD_MODE set while changing frames.
+        posHoldVioModeExited();
+    }
+#endif
 #endif
 
     if (IS_RC_MODE_ACTIVE(BOXHORIZON) && canUseHorizonMode && sensors(SENSOR_ACC)) {

@@ -25,6 +25,9 @@
 #define POSHOLD_TASK_RATE_HZ 100 // hz
 
 void posHoldInit(void);
+#ifdef USE_MICOVIO_POSHOLD
+void posHoldVioModeExited(void);
+#endif
 void updatePosHold(timeUs_t currentTimeUs);
 bool isAutopilotInControl(void);
 

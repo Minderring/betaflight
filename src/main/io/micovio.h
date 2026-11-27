@@ -48,7 +48,7 @@ typedef struct {
     mavlink_odometry_t message;
 } micoVioOdometry_t;
 
-// Diagnostic coordinates relative to MicoVIO's own origin. Its fixed local X
+// Coordinates relative to MicoVIO's own origin. Its fixed local X
 // and Y serve as north and east respectively, with no geographic alignment.
 typedef struct {
     float northCm;
@@ -56,7 +56,8 @@ typedef struct {
     float northVelocityCms;
     float eastVelocityCms;
     float yawDeciDegrees; // Signed, clockwise from local X, within +/-1800.
-    timeUs_t receivedAtUs;
+    timeUs_t receivedAtUs; // FC time of the observation, excluding timestamped duplicates.
+    uint32_t referenceEpoch; // Changes on recovery, even if control missed the invalid frame.
     int8_t quality;
     uint8_t resetCounter;
     uint8_t sequence;

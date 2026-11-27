@@ -50,9 +50,10 @@ INCLUDE_DIRS       += $(CONFIG_PATH)
 # include the config's config.mk if it exists
 -include $(CONFIG_PATH)/config.mk
 
-# The MicoVIO supplies the only external altitude observation on this test board.
+# MicoVIO supplies local odometry for position hold and downward range for altitude.
 ifeq ($(CONFIG),MICOAIR743V2)
 TARGET_FLAGS += -DUSE_MICOVIO -DMICOVIO_UART=SERIAL_PORT_UART4 -DUART4_RX_BUFFER_SIZE=1024
+TARGET_FLAGS += -DUSE_POSITION_HOLD= -DUSE_MICOVIO_POSHOLD
 TARGET_FLAGS += -DUSE_RANGEFINDER= -DUSE_ALTITUDE_HOLD= -DDEFAULT_FEATURES=FEATURE_RANGEFINDER \
                 -DDEFAULT_RANGEFINDER_HARDWARE=RANGEFINDER_MICOVIO -DDEFAULT_ALTITUDE_SOURCE=ALTITUDE_SOURCE_RANGEFINDER_ONLY
 endif

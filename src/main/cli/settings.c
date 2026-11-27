@@ -151,7 +151,10 @@
 
 #if defined(USE_POSITION_HOLD)
 const char * const lookupTablePosHoldSource[] = {
-    "AUTO", "GPS_ONLY", "OPTICALFLOW_ONLY"
+    "AUTO", "GPS_ONLY", "OPTICALFLOW_ONLY",
+#ifdef USE_MICOVIO_POSHOLD
+    "MICOVIO",
+#endif
 };
 #endif
 
