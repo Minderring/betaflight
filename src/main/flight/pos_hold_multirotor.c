@@ -39,6 +39,7 @@
 #ifdef USE_MICOVIO_POSHOLD
 #include "drivers/time.h"
 #include "fc/rc_modes.h"
+#include "flight/micovio_prediction.h"
 #include "io/micovio.h"
 #endif
 
@@ -58,8 +59,33 @@ typedef struct posHoldState_s {
 
 static posHoldState_t posHold;
 
+#ifdef USE_MICOVIO_POSHOLD
+static struct {
+    positionEstimate3d_t estimate;
+    float yawDeciDegrees;
+    int ageMs;
+    timeUs_t updatedAtUs;
+    uint32_t epoch;
+} predictedVio;
+
+bool posHoldGetVioPrediction(positionEstimate3d_t *est, float *yawDeciDegrees, int *ageMs)
+{
+    if (!predictedVio.estimate.isValidXY) {
+        return false;
+    }
+    *est = predictedVio.estimate;
+    *yawDeciDegrees = predictedVio.yawDeciDegrees;
+    *ageMs = predictedVio.ageMs;
+    return true;
+}
+#endif
+
 void posHoldInit(void)
 {
+#ifdef USE_MICOVIO_POSHOLD
+    micoVioResetImuHistory();
+    predictedVio.estimate.isValidXY = false;
+#endif
     posHold.deadband = posHoldConfig()->deadband * 0.01f;
 }
 
@@ -117,30 +143,17 @@ static bool useMicoVio(void)
     return posHoldUsesMicoVio() && !FLIGHT_MODE(AUTOPILOT_MODE | GPS_RESCUE_MODE);
 }
 
-static bool micoVioReady(timeUs_t now, const micoVioHorizontal_t **sample)
+static void updateMicoVioHold(void)
 {
-    return micoVioGetHorizontal(now, sample) == MICOVIO_HORIZONTAL_VALID && posHoldVioAltitudeReady();
-}
-
-static void updateMicoVioHold(timeUs_t now)
-{
-    const micoVioHorizontal_t *sample;
     const bool wasReady = posHold.usingMicoVio && posHold.areSensorsOk;
     posHold.isEnabled = true;
     posHold.usingMicoVio = true;
-    posHold.areSensorsOk = micoVioReady(now, &sample);
+    posHold.areSensorsOk = predictedVio.estimate.isValidXY && posHoldVioAltitudeReady();
     posHold.isControlOk = false;
     if (posHold.areSensorsOk) {
-        // Only horizontal coordinates enter the control law. Their local
-        // axes are stored in the E,N order used by Betaflight's XY loops.
-        const positionEstimate3d_t est = {
-            .position.v = { [ENU_E] = sample->eastCm, [ENU_N] = sample->northCm },
-            .velocity.v = { [ENU_E] = sample->eastVelocityCms, [ENU_N] = sample->northVelocityCms },
-            .isValidXY = true,
-        };
-        const bool reanchor = !wasReady || posHold.referenceEpoch != sample->referenceEpoch;
-        posHold.referenceEpoch = sample->referenceEpoch;
-        posHold.isControlOk = positionControlLocal(&est, sample->yawDeciDegrees, reanchor, posHoldSticksActive());
+        const bool reanchor = !wasReady || posHold.referenceEpoch != predictedVio.epoch;
+        posHold.referenceEpoch = predictedVio.epoch;
+        posHold.isControlOk = positionControlLocal(&predictedVio.estimate, predictedVio.yawDeciDegrees, reanchor, posHoldSticksActive());
     }
     if (!posHold.isControlOk) {
         releaseMicoVioAngles();
@@ -163,9 +176,21 @@ void posHoldVioModeExited(void)
 void updatePosHold(timeUs_t currentTimeUs)
 {
 #ifdef USE_MICOVIO_POSHOLD
-    if (FLIGHT_MODE(POS_HOLD_MODE) && useMicoVio()) {
-        updateMicoVioHold(currentTimeUs);
-        return;
+    if (posHoldUsesMicoVio()) {
+        const micoVioHorizontal_t *sample;
+        const bool valid = micoVioGetHorizontal(currentTimeUs, &sample) == MICOVIO_HORIZONTAL_VALID;
+        if (micoVioPredictHorizontal(currentTimeUs, valid ? sample : NULL, &predictedVio.estimate, &predictedVio.yawDeciDegrees)) {
+            predictedVio.updatedAtUs = currentTimeUs;
+            predictedVio.ageMs = (cmpTimeUs(currentTimeUs, sample->receivedAtUs) + MICOVIO_OBSERVATION_DELAY_US) / 1000;
+            predictedVio.epoch = sample->referenceEpoch;
+        }
+        if (FLIGHT_MODE(POS_HOLD_MODE) && useMicoVio()) {
+            updateMicoVioHold();
+            return;
+        }
+    } else {
+        predictedVio.estimate.isValidXY = false;
+        micoVioResetImuHistory();
     }
     posHoldVioModeExited();
 #else
@@ -230,7 +255,10 @@ bool posHoldReady(void) {
 #ifdef USE_MICOVIO_POSHOLD
     if (useMicoVio()) {
         const micoVioHorizontal_t *sample;
-        return micoVioReady(micros(), &sample);
+        const timeUs_t now = micros();
+        return micoVioGetHorizontal(now, &sample) == MICOVIO_HORIZONTAL_VALID && posHoldVioAltitudeReady()
+            && predictedVio.estimate.isValidXY && predictedVio.epoch == sample->referenceEpoch
+            && cmpTimeUs(now, predictedVio.updatedAtUs) <= MICOVIO_IMU_MAX_GAP_US;
     }
 #endif
     return sensorsOk();

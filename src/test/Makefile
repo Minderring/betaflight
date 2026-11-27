@@ -599,6 +599,8 @@ position_rescue_geometry_unittest_SRC := \
 
 
 poshold_unittest_SRC := \
+		$(USER_DIR)/common/encoding.c \
+		$(USER_DIR)/flight/micovio_prediction.c \
 		$(USER_DIR)/flight/autopilot_multirotor.c \
 		$(USER_DIR)/flight/pos_hold_multirotor.c \
 		$(USER_DIR)/pg/pos_hold_multirotor.c \

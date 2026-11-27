@@ -20,7 +20,16 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 uint32_t castFloatBytesToInt(float f);
+
+static inline bool isFiniteFloat(float value)
+{
+    // The flight build uses -ffast-math; inspect the binary32 exponent so
+    // NaNs and infinities on the wire are still rejected by optimized builds.
+    return (castFloatBytesToInt(value) & 0x7f800000U) != 0x7f800000U;
+}
+
 uint32_t zigzagEncode(int32_t value);

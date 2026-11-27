@@ -38,6 +38,7 @@ typedef struct positionEstimate3d_s {
     bool isValidZ;             // true if at least one Z measurement source active
 } positionEstimate3d_t;
 
+void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp); // cm/s² in the FC earth frame
 void positionEstimatorInit(void);
 void positionEstimatorUpdate(void);
 

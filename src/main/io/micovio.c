@@ -78,13 +78,6 @@ bool micoVioInit(void)
     return stats.portOpen;
 }
 
-static bool finiteFloat(float value)
-{
-    // The flight build uses -ffast-math; inspect the binary32 exponent so
-    // NaNs and infinities on the wire are still rejected by optimized builds.
-    return (castFloatBytesToInt(value) & 0x7f800000U) != 0x7f800000U;
-}
-
 static micoVioHorizontalStatus_e updateHorizontal(bool sourceChanged)
 {
     const mavlink_odometry_t *o = &odometry.message;
@@ -100,14 +93,14 @@ static micoVioHorizontalStatus_e updateHorizontal(bool sourceChanged)
     if (o->quality <= 0 || o->quality > 100) {
         return MICOVIO_HORIZONTAL_BAD_QUALITY;
     }
-    if (!finiteFloat(o->x) || !finiteFloat(o->y) ||
-        !finiteFloat(o->vx) || !finiteFloat(o->vy) || !finiteFloat(o->vz)) {
+    if (!isFiniteFloat(o->x) || !isFiniteFloat(o->y) ||
+        !isFiniteFloat(o->vx) || !isFiniteFloat(o->vy) || !isFiniteFloat(o->vz)) {
         return MICOVIO_HORIZONTAL_BAD_DATA;
     }
 
     const float w = o->q[0], x = o->q[1], y = o->q[2], z = o->q[3];
     const float normSq = w * w + x * x + y * y + z * z;
-    if (!finiteFloat(normSq) || normSq < 0.81f || normSq > 1.21f) { // Unit quaternion, allow modest scale error.
+    if (!isFiniteFloat(normSq) || normSq < 0.81f || normSq > 1.21f) { // Unit quaternion, allow modest scale error.
         return MICOVIO_HORIZONTAL_BAD_DATA;
     }
 
@@ -127,7 +120,7 @@ static micoVioHorizontalStatus_e updateHorizontal(bool sourceChanged)
     const float eastCm = o->y * 100.0f;
     const float northVelocityCms = (northForward * o->vx + northRight * o->vy + northDown * o->vz) * 100.0f;
     const float eastVelocityCms = (eastForward * o->vx + eastRight * o->vy + eastDown * o->vz) * 100.0f;
-    if (!finiteFloat(northCm) || !finiteFloat(eastCm) || !finiteFloat(northVelocityCms) || !finiteFloat(eastVelocityCms)) {
+    if (!isFiniteFloat(northCm) || !isFiniteFloat(eastCm) || !isFiniteFloat(northVelocityCms) || !isFiniteFloat(eastVelocityCms)) {
         return MICOVIO_HORIZONTAL_BAD_DATA;
     }
 

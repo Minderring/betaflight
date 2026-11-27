@@ -26,7 +26,10 @@
 
 void posHoldInit(void);
 #ifdef USE_MICOVIO_POSHOLD
+#include "flight/position_estimator.h"
 void posHoldVioModeExited(void);
+// Last 100 Hz prediction in the VIO local frame, with observation age at that tick.
+bool posHoldGetVioPrediction(positionEstimate3d_t *est, float *yawDeciDegrees, int *ageMs);
 #endif
 void updatePosHold(timeUs_t currentTimeUs);
 bool isAutopilotInControl(void);

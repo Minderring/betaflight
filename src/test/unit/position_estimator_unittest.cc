@@ -19,10 +19,6 @@ extern "C" {
 #include "flight/position.h"
 #include "flight/position_estimator.h"
 
-// STATIC_UNIT_TESTED in position_estimator.c — gravity-removed earth-frame
-// linear acceleration in ENU (cm/s^2).
-void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp);
-
 #include "io/gps.h"
 
 #include "sensors/acceleration.h"

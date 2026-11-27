@@ -291,7 +291,7 @@ void positionEstimatorEnableXY(bool enable)
 }
 
 // Compute earth-frame linear acceleration from IMU (gravity removed), in cm/s^2 ENU
-STATIC_UNIT_TESTED void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp)
+void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp)
 {
     const float accScale = acc.dev.acc_1G_rec;
     vector3_t accBF = {{ acc.accADC.x * accScale,

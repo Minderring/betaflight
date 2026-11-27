@@ -68,6 +68,9 @@
 #include "flight/mixer.h"
 #include "flight/pid.h"
 #include "flight/position.h"
+#ifdef USE_MICOVIO_POSHOLD
+#include "flight/pos_hold_multirotor.h"
+#endif
 #include "flight/rpm_filter.h"
 #include "flight/servos.h"
 #include "flight/imu.h"
@@ -210,6 +213,15 @@ static const blackboxDeltaFieldDefinition_t blackboxMainFields[] = {
     {"vioStatus",       -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
     {"vioSeq",          -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
     {"vioReset",        -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+#endif
+#ifdef USE_MICOVIO_POSHOLD
+    // The independently encoded age terminates this five-field TAG8 group for every field selection.
+    {"vioPredNorthMm",     -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioPredEastMm",      -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioPredVelNorthMms", -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioPredVelEastMms",  -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioPredYawDeciDeg",  -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioPredAgeMs",       -1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(SIGNED_VB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(SIGNED_VB), CONDITION(MICOVIO)},
 #endif
     {"axisP",       0, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(PID)},
     {"axisP",       1, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(PID)},
@@ -390,6 +402,10 @@ typedef struct blackboxMainState_s {
     int16_t debug[DEBUG16_VALUE_COUNT];
 #ifdef USE_MICOVIO
     int32_t micoVio[8]; // Field order matches the TAG8 group in blackboxMainFields.
+#endif
+#ifdef USE_MICOVIO_POSHOLD
+    int32_t micoVioPrediction[5];
+    int32_t micoVioPredictionAgeMs;
 #endif
     int16_t motor[MAX_SUPPORTED_MOTORS];
     int16_t servo[MAX_SUPPORTED_SERVOS];
@@ -701,6 +717,10 @@ static void writeIntraframe(void)
 #ifdef USE_MICOVIO
     if (testBlackboxCondition(CONDITION(MICOVIO))) {
         blackboxWriteSignedVBArray(blackboxCurrent->micoVio, ARRAYLEN(blackboxCurrent->micoVio));
+#ifdef USE_MICOVIO_POSHOLD
+        blackboxWriteSignedVBArray(blackboxCurrent->micoVioPrediction, ARRAYLEN(blackboxCurrent->micoVioPrediction));
+        blackboxWriteSignedVB(blackboxCurrent->micoVioPredictionAgeMs);
+#endif
     }
 #endif
 
@@ -882,6 +902,11 @@ static void writeInterframe(void)
     if (testBlackboxCondition(CONDITION(MICOVIO))) {
         arraySubInt32(deltas, blackboxCurrent->micoVio, blackboxLast->micoVio, ARRAYLEN(blackboxCurrent->micoVio));
         blackboxWriteTag8_8SVB(deltas, ARRAYLEN(blackboxCurrent->micoVio));
+#ifdef USE_MICOVIO_POSHOLD
+        arraySubInt32(deltas, blackboxCurrent->micoVioPrediction, blackboxLast->micoVioPrediction, ARRAYLEN(blackboxCurrent->micoVioPrediction));
+        blackboxWriteTag8_8SVB(deltas, ARRAYLEN(blackboxCurrent->micoVioPrediction));
+        blackboxWriteSignedVB(blackboxCurrent->micoVioPredictionAgeMs - blackboxLast->micoVioPredictionAgeMs);
+#endif
     }
 #endif
 
@@ -1314,6 +1339,26 @@ static void loadMicoVioState(timeUs_t currentTimeUs, int32_t fields[8])
     fields[6] = sample->sequence;
     fields[7] = sample->resetCounter;
 }
+
+#ifdef USE_MICOVIO_POSHOLD
+static void loadMicoVioPrediction(blackboxMainState_t *current)
+{
+    positionEstimate3d_t est;
+    float yawDeciDegrees;
+    int ageMs;
+    if (posHoldGetVioPrediction(&est, &yawDeciDegrees, &ageMs)) {
+        current->micoVioPrediction[0] = blackboxRoundMicoVio(est.position.v[ENU_N] * 10.0f);
+        current->micoVioPrediction[1] = blackboxRoundMicoVio(est.position.v[ENU_E] * 10.0f);
+        current->micoVioPrediction[2] = blackboxRoundMicoVio(est.velocity.v[ENU_N] * 10.0f);
+        current->micoVioPrediction[3] = blackboxRoundMicoVio(est.velocity.v[ENU_E] * 10.0f);
+        current->micoVioPrediction[4] = lrintf(yawDeciDegrees);
+        current->micoVioPredictionAgeMs = ageMs;
+    } else {
+        memset(current->micoVioPrediction, 0, sizeof(current->micoVioPrediction));
+        current->micoVioPredictionAgeMs = -1;
+    }
+}
+#endif
 #endif
 
 /**
@@ -1328,6 +1373,9 @@ static void loadMainState(timeUs_t currentTimeUs)
 #ifdef USE_MICOVIO
     if (testBlackboxCondition(CONDITION(MICOVIO))) {
         loadMicoVioState(currentTimeUs, blackboxCurrent->micoVio);
+#ifdef USE_MICOVIO_POSHOLD
+        loadMicoVioPrediction(blackboxCurrent);
+#endif
     }
 #endif
     for (int i = 0; i < XYZ_AXIS_COUNT; i++) {
