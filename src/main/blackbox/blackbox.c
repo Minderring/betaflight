@@ -1319,6 +1319,10 @@ static void writeGPSFrame(timeUs_t currentTimeUs)
 static int32_t blackboxRoundMicoVio(float value)
 {
     // Both the rounded value and the difference between two samples must fit in a signed VB.
+    // Reserve an out-of-range integer for a valid pose with unavailable reported velocity.
+    if (!isFiniteFloat(value)) {
+        return -1000000001;
+    }
     return lrintf(constrainf(value, -1e9f, 1e9f));
 }
 

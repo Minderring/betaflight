@@ -83,7 +83,7 @@ bool micoVioPredictHorizontal(timeUs_t now, const micoVioHorizontal_t *observati
 {
     estimate->isValidXY = false;
     recordImu(now); // Keep history warm before mode entry and across VIO dropouts.
-    if (!observation || count < 2 || cmpTimeUs(now, observation->receivedAtUs) < 0) {
+    if (!observation || !observation->positionRateValid || count < 2 || cmpTimeUs(now, observation->receivedAtUs) < 0) {
         return false;
     }
     const timeUs_t observedAt = observation->receivedAtUs - MICOVIO_OBSERVATION_DELAY_US;
@@ -132,10 +132,11 @@ bool micoVioPredictHorizontal(timeUs_t now, const micoVioHorizontal_t *observati
     float sinOffset, cosOffset;
     sincosf_approx(headingOffset, &sinOffset, &cosOffset);
     const float dt = cmpTimeUs(now, observedAt) * 1e-6f;
-    estimate->position.x = observation->eastCm + dt * observation->eastVelocityCms + cosOffset * deltaPos.x + sinOffset * deltaPos.y;
-    estimate->position.y = observation->northCm + dt * observation->northVelocityCms + cosOffset * deltaPos.y - sinOffset * deltaPos.x;
-    estimate->velocity.x = observation->eastVelocityCms + cosOffset * deltaVel.x + sinOffset * deltaVel.y;
-    estimate->velocity.y = observation->northVelocityCms + cosOffset * deltaVel.y - sinOffset * deltaVel.x;
+    // The velocity at the observation comes from the local position history.
+    estimate->position.x = observation->eastCm + dt * observation->eastPositionRateCms + cosOffset * deltaPos.x + sinOffset * deltaPos.y;
+    estimate->position.y = observation->northCm + dt * observation->northPositionRateCms + cosOffset * deltaPos.y - sinOffset * deltaPos.x;
+    estimate->velocity.x = observation->eastPositionRateCms + cosOffset * deltaVel.x + sinOffset * deltaVel.y;
+    estimate->velocity.y = observation->northPositionRateCms + cosOffset * deltaVel.y - sinOffset * deltaVel.x;
     *yawDeciDegrees = DEGREES_TO_DECIDEGREES(RADIANS_TO_DEGREES(wrapPi(history[newest].heading + headingOffset)));
     estimate->isValidXY = isFiniteFloat(estimate->position.x) && isFiniteFloat(estimate->position.y)
         && isFiniteFloat(estimate->velocity.x) && isFiniteFloat(estimate->velocity.y) && isFiniteFloat(*yawDeciDegrees);

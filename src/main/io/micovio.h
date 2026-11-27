@@ -53,14 +53,19 @@ typedef struct {
 typedef struct {
     float northCm;
     float eastCm;
+    // Rotated ODOMETRY twist, for logging only. NAN when unusable.
     float northVelocityCms;
     float eastVelocityCms;
+    // Local velocity derived solely from the horizontal position history.
+    float northPositionRateCms;
+    float eastPositionRateCms;
     float yawDeciDegrees; // Signed, clockwise from local X, within +/-1800.
     timeUs_t receivedAtUs; // FC time of the observation, excluding timestamped duplicates.
     uint32_t referenceEpoch; // Changes on recovery, even if control missed the invalid frame.
     int8_t quality;
     uint8_t resetCounter;
     uint8_t sequence;
+    bool positionRateValid;
 } micoVioHorizontal_t;
 
 // These values are part of the Blackbox log format.

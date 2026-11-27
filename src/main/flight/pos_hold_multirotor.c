@@ -256,7 +256,7 @@ bool posHoldReady(void) {
     if (useMicoVio()) {
         const micoVioHorizontal_t *sample;
         const timeUs_t now = micros();
-        return micoVioGetHorizontal(now, &sample) == MICOVIO_HORIZONTAL_VALID && posHoldVioAltitudeReady()
+        return micoVioGetHorizontal(now, &sample) == MICOVIO_HORIZONTAL_VALID && sample->positionRateValid && posHoldVioAltitudeReady()
             && predictedVio.estimate.isValidXY && predictedVio.epoch == sample->referenceEpoch
             && cmpTimeUs(now, predictedVio.updatedAtUs) <= MICOVIO_IMU_MAX_GAP_US;
     }
