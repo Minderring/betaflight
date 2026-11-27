@@ -28,7 +28,8 @@ void posHoldInit(void);
 #ifdef USE_MICOVIO_POSHOLD
 #include "flight/position_estimator.h"
 void posHoldVioModeExited(void);
-// Last 100 Hz prediction in the VIO local frame, with observation age at that tick.
+// Upstream XY Kalman state used at the last control tick, in the VIO local frame.
+// Age is measured from the latest fused pose (RX minus sensor delay) to that control tick.
 bool posHoldGetVioPrediction(positionEstimate3d_t *est, float *yawDeciDegrees, int *ageMs);
 #endif
 void updatePosHold(timeUs_t currentTimeUs);

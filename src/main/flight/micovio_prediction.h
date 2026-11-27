@@ -18,12 +18,16 @@
 #pragma once
 
 #include "flight/position_estimator.h"
+#include "flight/position_filter.h"
 #include "io/micovio.h"
 
 #ifdef USE_MICOVIO_POSHOLD
-#define MICOVIO_OBSERVATION_DELAY_US 50000
+#define MICOVIO_OBSERVATION_DELAY_US 50000 // Assumed state time = decoded frame time - configured delay.
 #define MICOVIO_IMU_MAX_GAP_US 30000
+#define MICOVIO_POSITION_VARIANCE_CM2 25.0f // Initial per-axis measurement noise (5 cm std dev).
 
 void micoVioResetImuHistory(void);
-bool micoVioPredictHorizontal(timeUs_t now, const micoVioHorizontal_t *observation, positionEstimate3d_t *estimate, float *yawDeciDegrees);
+void micoVioRecordImu(timeUs_t now, float accelEast, float accelNorth, float headingRad);
+bool micoVioFusePosition(const micoVioHorizontal_t *observation, positionKalman_t *east, positionKalman_t *north, float qAccel);
+bool micoVioProjectEstimate(const positionKalman_t *east, const positionKalman_t *north, positionEstimate3d_t *estimate, float *yawDeciDegrees);
 #endif

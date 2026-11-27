@@ -219,163 +219,96 @@ TEST_F(MicoVioTest, RejectsInvalidHorizontalDataWithoutSuppressingRawLogging)
     EXPECT_EQ(10u, micoVioGetStats()->odometryFrames);
 }
 
-TEST_F(MicoVioTest, DerivesVelocityFromLocalPositionsUsingSensorTime)
+TEST_F(MicoVioTest, QueuesDistinctHorizontalPosesOnceInReceiptOrder)
 {
     auto o = localOdometry();
-    o.vx = 1000.0f; // Deliberately unrelated to the position history.
-    o.vy = -700.0f;
-    const micoVioHorizontal_t *h;
-    auto send = [&](unsigned elapsedUs) {
-        o.time_usec = UINT64_C(1700000000000000) + elapsedUs;
-        o.x = elapsedUs * 1e-6f;   // +1 m/s north
-        o.y = -2.0f * o.x;         // -2 m/s east
-        now += 8000;               // Uneven UART delivery relative to sensor time.
-        receive(odometryPacket(o));
-        ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
-    };
-    send(0);
-    EXPECT_FALSE(h->positionRateValid);
-    send(39000);
-    EXPECT_FALSE(h->positionRateValid);
-    send(50000);
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_NEAR(100.0f, h->northPositionRateCms, 0.001f);
-    EXPECT_NEAR(-200.0f, h->eastPositionRateCms, 0.001f);
-    send(83000);
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_NEAR(100.0f, h->northPositionRateCms, 0.001f);
-    EXPECT_NEAR(-200.0f, h->eastPositionRateCms, 0.001f);
-    EXPECT_FLOAT_EQ(100000.0f, h->northVelocityCms);
+    o.vx = std::numeric_limits<float>::quiet_NaN(); // A pose does not need a valid twist.
+    o.time_usec = 1000000;
+    o.x = 1.0f;
+    receive(odometryPacket(o));
+    const timeUs_t firstReceipt = now;
+    o.time_usec += 20000;
+    o.x = 2.0f;
+    receive(odometryPacket(o));
+    const timeUs_t secondReceipt = now;
 
-    // A later packet with the same stamp cannot move or refresh the held sample.
-    const timeUs_t observationUs = h->receivedAtUs;
-    o.x = 500.0f;
+    o.x = 10.0f; // Retransmission with the same sensor time, different MAVLink sequence.
     receive(odometryPacket(o));
-    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
-    EXPECT_EQ(h->receivedAtUs, observationUs);
-    EXPECT_NEAR(h->northCm, 8.3f, 0.001f);
-    EXPECT_NEAR(h->northPositionRateCms, 100.0f, 0.001f);
-    // Stop moving for 200 ms. The 100 ms filter decays by 100 / (100 + 200).
-    o.x = 0.083f;
-    o.time_usec += 200000;
-    receive(odometryPacket(o));
-    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
-    EXPECT_NEAR(h->northPositionRateCms, 100.0f / 3.0f, 0.001f);
-    EXPECT_NEAR(h->eastPositionRateCms, -200.0f / 3.0f, 0.001f);
+    const micoVioHorizontal_t *latest;
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &latest));
+    EXPECT_FLOAT_EQ(200.0f, latest->northCm);
+    EXPECT_EQ(secondReceipt, latest->receivedAtUs);
+    micoVioHorizontal_t pose;
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(firstReceipt, pose.receivedAtUs);
+    EXPECT_FLOAT_EQ(100.0f, pose.northCm);
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(secondReceipt, pose.receivedAtUs);
+    EXPECT_FLOAT_EQ(200.0f, pose.northCm);
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(3u, recorded.size()); // All wire packets, including the retransmission.
 }
 
-TEST_F(MicoVioTest, LimitsVelocityChangeFromASinglePositionStepAlongItsDirection)
+TEST_F(MicoVioTest, QueueOverflowKeepsNewestPosesInOrder)
+{
+    auto o = localOdometry();
+    for (unsigned i = 1; i <= 20; ++i) {
+        o.time_usec = i * 20000;
+        o.x = i;
+        receive(odometryPacket(o));
+    }
+    const unsigned drops = micoVioGetStats()->horizontalQueueDrops;
+    ASSERT_GT(drops, 0u);
+    micoVioHorizontal_t pose;
+    for (unsigned i = drops + 1; i <= 20; ++i) {
+        ASSERT_TRUE(micoVioPopHorizontal(&pose));
+        EXPECT_FLOAT_EQ(i * 100.0f, pose.northCm);
+    }
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(20u, recorded.size());
+}
+
+TEST_F(MicoVioTest, DiscardsPendingPosesAcrossQualityLossClockChangesAndTimeout)
 {
     auto o = localOdometry();
     o.time_usec = 1000000;
-    const micoVioHorizontal_t *h;
-    auto send = [&](unsigned dtUs) {
-        o.time_usec += dtUs;
-        receive(odometryPacket(o));
-        ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &h));
-    };
-    send(0);
-    send(50000);
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-
-    // A 5 cm step in one 10 ms sensor interval. Keep the pose and limit the rate.
-    o.x = 0.03f;
-    o.y = -0.04f;
-    send(10000);
-    const float limit = 980.665f * 0.010f;
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_NEAR(3.0f, h->northCm, 0.001f);
-    EXPECT_NEAR(-4.0f, h->eastCm, 0.001f);
-    EXPECT_NEAR(0.6f * limit, h->northPositionRateCms, 0.001f);
-    EXPECT_NEAR(-0.8f * limit, h->eastPositionRateCms, 0.001f);
-    send(20000); // No catch-up from the clipped part of the first step.
-    EXPECT_NEAR(0.6f * limit / 1.2f, h->northPositionRateCms, 0.001f);
-    EXPECT_NEAR(-0.8f * limit / 1.2f, h->eastPositionRateCms, 0.001f);
-
-    // The same estimator still converges to the steady slope of a moving pose.
-    for (unsigned i = 0; i < 100; ++i) {
-        o.x -= 0.006f;
-        o.y += 0.008f;
-        send(20000);
-    }
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_NEAR(-30.0f, h->northPositionRateCms, 0.001f);
-    EXPECT_NEAR(40.0f, h->eastPositionRateCms, 0.001f);
-
-    // Finite metre coordinates whose squared rate change overflows must re-warm.
-    o.x = 1e21f;
-    send(20000);
-    EXPECT_FALSE(h->positionRateValid);
-    send(50000);
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-}
-
-TEST_F(MicoVioTest, WarmsUpAgainOnClockChangeOrGapWithoutBridgingPositions)
-{
-    auto o = localOdometry();
-    o.vx = std::numeric_limits<float>::infinity();
-    const micoVioHorizontal_t *h;
-    auto send = [&](uint64_t sensorUs, float northM, timeUs_t receiptUs) {
-        o.time_usec = sensorUs;
-        o.x = northM;
-        now = receiptUs - 1;
-        receive(odometryPacket(o));
-        return micoVioGetHorizontal(now, &h);
-    };
-    const auto valid = MICOVIO_HORIZONTAL_VALID;
-    EXPECT_EQ(valid, send(1000000, 0, 20000));
-    EXPECT_EQ(valid, send(1050000, 0, 50000));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-    EXPECT_FALSE(isFiniteFloat(h->northVelocityCms));
-    uint32_t epoch = h->referenceEpoch;
-    EXPECT_EQ(valid, send(1500000, 40, 70000)); // Sensor gap, even though UART is fresh.
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_NE(epoch, h->referenceEpoch);
-    EXPECT_EQ(valid, send(1550000, 40, 100000));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-    epoch = h->referenceEpoch;
-    EXPECT_EQ(MICOVIO_HORIZONTAL_RESET, send(9000, 60, 120000)); // Clock restarted.
-    EXPECT_EQ(valid, send(19000, 60, 140000));
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_NE(epoch, h->referenceEpoch);
-    EXPECT_EQ(valid, send(69000, 60, 160000));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-
-    // Zero sensor timestamps use FC intervals; switching clocks starts a fresh baseline.
-    epoch = h->referenceEpoch;
-    EXPECT_EQ(valid, send(0, 80, 180000));
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_NE(epoch, h->referenceEpoch);
-    EXPECT_EQ(valid, send(0, 80.125f, 242500));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_NEAR(200.0f, h->northPositionRateCms, 0.001f);
-    EXPECT_EQ(valid, send(2000000, 500, 262500));
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_EQ(valid, send(2050000, 500, 302500));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-
-    // Loss of pose quality and local resets also discard a large coordinate step.
+    receive(odometryPacket(o));
+    const micoVioHorizontal_t *latest;
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &latest));
+    uint32_t epoch = latest->referenceEpoch;
     o.quality = 0;
-    EXPECT_EQ(MICOVIO_HORIZONTAL_BAD_QUALITY, send(2070000, 501, 322500));
+    o.time_usec += 20000;
+    receive(odometryPacket(o));
+    micoVioHorizontal_t pose;
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
     o.quality = 80;
-    EXPECT_EQ(valid, send(2090000, -100, 342500));
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_EQ(valid, send(2140000, -100, 392500));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
-    ++o.reset_counter;
-    EXPECT_EQ(MICOVIO_HORIZONTAL_RESET, send(2160000, 0, 412500));
-    EXPECT_EQ(valid, send(2180000, 4, 432500));
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_EQ(valid, send(2230000, 4, 482500));
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
+    o.time_usec += 20000;
+    receive(odometryPacket(o));
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    EXPECT_NE(epoch, pose.referenceEpoch);
+    epoch = pose.referenceEpoch;
+
+    o.time_usec += 20000;
+    receive(odometryPacket(o));
+    o.time_usec += 300000; // Sensor gap although UART stayed fresh.
+    receive(odometryPacket(o));
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(now, pose.receivedAtUs);
+    EXPECT_NE(epoch, pose.referenceEpoch);
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
+    epoch = pose.referenceEpoch;
+    o.time_usec += 20000;
+    receive(odometryPacket(o));
+    o.time_usec = 0;
+    receive(odometryPacket(o)); // Switching between stamped and unstamped poses.
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(now, pose.receivedAtUs);
+    EXPECT_NE(epoch, pose.referenceEpoch);
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
+    receive(odometryPacket(o));
+    now += 250000;
+    micoVioUpdate(now);
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
 }
 
 TEST_F(MicoVioTest, SeparatesReferenceResetsAndExpiresEvenAcrossClockWrap)
@@ -404,32 +337,28 @@ TEST_F(MicoVioTest, SeparatesReferenceResetsAndExpiresEvenAcrossClockWrap)
     EXPECT_EQ(MICOVIO_HORIZONTAL_NO_DATA, micoVioGetHorizontal(now, &h));
 }
 
-TEST_F(MicoVioTest, UnstampedPositionRateSurvivesFlightClockWrapAndRestartsAfterTimeout)
+TEST_F(MicoVioTest, UnstampedPosesUseReceptionClockAcrossWrapAndIgnoreRepeatedPackets)
 {
     auto o = localOdometry();
-    const micoVioHorizontal_t *h;
-    auto send = [&] {
-        receive(odometryPacket(o));
-        return micoVioGetHorizontal(now, &h);
-    };
     now = std::numeric_limits<timeUs_t>::max() - 30000;
-    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, send());
-    ASSERT_FALSE(h->positionRateValid);
-    o.x = 0.25f;
-    now += 62499; // receive() advances the clock by 1 us.
-    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, send());
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_NEAR(400.0f, h->northPositionRateCms, 0.001f);
-    const uint32_t epoch = h->referenceEpoch;
-    now += 250000;
-    o.x = -40.0f;
-    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, send());
-    EXPECT_FALSE(h->positionRateValid);
-    EXPECT_NE(epoch, h->referenceEpoch);
+    const auto first = odometryPacket(o);
+    receive(first);
+    micoVioHorizontal_t pose;
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    const uint32_t epoch = pose.referenceEpoch;
+    const timeUs_t firstReceipt = pose.receivedAtUs;
     now += 50000;
-    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, send());
-    ASSERT_TRUE(h->positionRateValid);
-    EXPECT_FLOAT_EQ(0, h->northPositionRateCms);
+    receive(first);
+    EXPECT_FALSE(micoVioPopHorizontal(&pose));
+    const micoVioHorizontal_t *latest;
+    ASSERT_EQ(MICOVIO_HORIZONTAL_VALID, micoVioGetHorizontal(now, &latest));
+    EXPECT_EQ(firstReceipt, latest->receivedAtUs);
+    o.x = 0.25f;
+    receive(odometryPacket(o));
+    ASSERT_TRUE(micoVioPopHorizontal(&pose));
+    EXPECT_EQ(now, pose.receivedAtUs);
+    EXPECT_EQ(epoch, pose.referenceEpoch);
+    EXPECT_FLOAT_EQ(25.0f, pose.northCm);
 }
 
 TEST_F(MicoVioTest, PreservesDiscontinuitiesAcrossControlTicks)

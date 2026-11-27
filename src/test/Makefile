@@ -291,6 +291,7 @@ micovio_unittest_SRC := \
 
 micovio_unittest_DEFINES := \
 		USE_MICOVIO= \
+		USE_MICOVIO_POSHOLD= \
 		USE_RANGEFINDER= \
 		USE_BLACKBOX= \
 		USE_SDCARD=
@@ -600,7 +601,6 @@ position_rescue_geometry_unittest_SRC := \
 
 poshold_unittest_SRC := \
 		$(USER_DIR)/common/encoding.c \
-		$(USER_DIR)/flight/micovio_prediction.c \
 		$(USER_DIR)/flight/autopilot_multirotor.c \
 		$(USER_DIR)/flight/pos_hold_multirotor.c \
 		$(USER_DIR)/pg/pos_hold_multirotor.c \
@@ -612,12 +612,18 @@ poshold_unittest_SRC := \
 poshold_unittest_DEFINES := USE_POSITION_HOLD= USE_MICOVIO= USE_MICOVIO_POSHOLD=
 
 position_estimator_unittest_SRC := \
+		$(USER_DIR)/common/encoding.c \
+		$(USER_DIR)/flight/micovio_prediction.c \
+		$(USER_DIR)/pg/pos_hold_multirotor.c \
 		$(USER_DIR)/flight/position_estimator.c \
 		$(USER_DIR)/flight/position_filter.c \
 		$(USER_DIR)/common/maths.c \
 		$(USER_DIR)/common/vector.c
 
 position_estimator_unittest_DEFINES := \
+		USE_POSITION_HOLD= \
+		USE_MICOVIO= \
+		USE_MICOVIO_POSHOLD= \
 		USE_GPS= \
 		USE_BARO= \
 		USE_RANGEFINDER=

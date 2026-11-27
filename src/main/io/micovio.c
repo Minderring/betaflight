@@ -37,9 +37,6 @@
 #define MICOVIO_RX_BUDGET 256
 #define MICOVIO_FRAME_GAP_US 20000 // A full MAVLink frame takes about 3 ms at 921600 baud.
 #define MICOVIO_ODOMETRY_TIMEOUT_US 250000 // Expected report interval is approximately 20 ms.
-#define MICOVIO_POSITION_RATE_WARMUP_US 50000
-#define MICOVIO_POSITION_RATE_TAU_S 0.10f
-#define MICOVIO_POSITION_RATE_MAX_ACCEL_CMSS 980.665f
 
 static serialPort_t *port;
 // These are CPU-side copies, separate from the UART DMA receive buffer.
@@ -53,18 +50,41 @@ static uint8_t lastSystemId, lastComponentId, lastSequence;
 static micoVioDistance_t distance;
 static micoVioOdometry_t odometry;
 static micoVioHorizontal_t horizontal;
-// The first pose during warmup, then the last pose used for differentiation.
-static struct {
-    uint64_t sensorTimeUs;
-    timeUs_t receivedAtUs;
-    float northCm;
-    float eastCm;
-} rateAnchor;
 static micoVioHorizontalStatus_e horizontalStatus;
 static uint32_t horizontalEpoch;
 static bool haveHorizontalReference;
 static uint8_t horizontalResetCounter;
 static micoVioStats_t stats;
+
+#ifdef USE_MICOVIO_POSHOLD
+// Usually 0–2 poses arrive between 100 Hz estimator ticks. Keep the newest
+// samples if the estimator stalls, without affecting the raw packet log.
+static micoVioHorizontal_t pendingPoses[8];
+static unsigned pendingHead;
+static unsigned pendingCount;
+
+static void queueHorizontal(void)
+{
+    if (pendingCount < ARRAYLEN(pendingPoses)) {
+        ++pendingCount;
+    } else {
+        ++stats.horizontalQueueDrops;
+    }
+    pendingPoses[pendingHead] = horizontal;
+    pendingHead = (pendingHead + 1) % ARRAYLEN(pendingPoses);
+}
+
+bool micoVioPopHorizontal(micoVioHorizontal_t *out)
+{
+    if (!pendingCount) {
+        return false;
+    }
+    const unsigned oldest = (pendingHead + ARRAYLEN(pendingPoses) - pendingCount) % ARRAYLEN(pendingPoses);
+    *out = pendingPoses[oldest];
+    --pendingCount;
+    return true;
+}
+#endif
 
 bool micoVioInit(void)
 {
@@ -79,6 +99,9 @@ bool micoVioInit(void)
     odometry.info.payloadLength = 0;
     horizontal = (micoVioHorizontal_t){0};
     horizontalStatus = MICOVIO_HORIZONTAL_NO_DATA;
+#ifdef USE_MICOVIO_POSHOLD
+    pendingCount = 0;
+#endif
     haveHorizontalReference = false;
 
     const serialPortConfig_t *config = findSerialPortConfig(FUNCTION_MICOVIO);
@@ -153,61 +176,14 @@ static micoVioHorizontalStatus_e updateHorizontal(bool sourceChanged)
     return MICOVIO_HORIZONTAL_VALID;
 }
 
-static void setPositionRate(float north, float east, const micoVioHorizontal_t *previous, float dt)
-{
-    if (!isFiniteFloat(north) || !isFiniteFloat(east)) {
-        return;
-    }
-    if (previous->positionRateValid) {
-        // Limit the vector change from a single pose step, preserving direction.
-        const float deltaNorth = north - previous->northPositionRateCms;
-        const float deltaEast = east - previous->eastPositionRateCms;
-        const float deltaSquared = sq(deltaNorth) + sq(deltaEast);
-        if (!isFiniteFloat(deltaSquared)) {
-            return; // Rebuild the baseline after numeric overflow.
-        }
-        const float limit = MICOVIO_POSITION_RATE_MAX_ACCEL_CMSS * dt;
-        if (deltaSquared > sq(limit)) {
-            const float scale = limit / sqrtf(deltaSquared);
-            north = previous->northPositionRateCms + scale * deltaNorth;
-            east = previous->eastPositionRateCms + scale * deltaEast;
-        }
-    }
-    horizontal.northPositionRateCms = north;
-    horizontal.eastPositionRateCms = east;
-    horizontal.positionRateValid = true;
-}
-
-static void updatePositionRate(uint64_t sensorTime, const micoVioHorizontal_t *previous, bool newBaseline)
-{
-    if (!newBaseline) {
-        const uint64_t elapsedUs = sensorTime ? sensorTime - rateAnchor.sensorTimeUs
-            : (timeUs_t)(horizontal.receivedAtUs - rateAnchor.receivedAtUs);
-        if (elapsedUs == 0 || (!previous->positionRateValid && elapsedUs < MICOVIO_POSITION_RATE_WARMUP_US)) {
-            horizontal.northPositionRateCms = previous->northPositionRateCms;
-            horizontal.eastPositionRateCms = previous->eastPositionRateCms;
-            horizontal.positionRateValid = previous->positionRateValid;
-            return;
-        }
-        // Initialize with the slope over the warmup interval. Subsequent steps
-        // use a first-order filtered derivative with the actual observation dt.
-        const float dt = (float)elapsedUs * 1e-6f;
-        const float tau = previous->positionRateValid ? MICOVIO_POSITION_RATE_TAU_S : 0.0f;
-        const float north = (horizontal.northCm - rateAnchor.northCm + tau * previous->northPositionRateCms) / (tau + dt);
-        const float east = (horizontal.eastCm - rateAnchor.eastCm + tau * previous->eastPositionRateCms) / (tau + dt);
-        setPositionRate(north, east, previous, dt);
-    }
-    rateAnchor.sensorTimeUs = sensorTime;
-    rateAnchor.receivedAtUs = horizontal.receivedAtUs;
-    rateAnchor.northCm = horizontal.northCm;
-    rateAnchor.eastCm = horizontal.eastCm;
-}
-
 static void expireHorizontal(timeUs_t now)
 {
     // Latch the timeout so wrap of the 32-bit FC clock cannot revive a sample.
     if (horizontalStatus != MICOVIO_HORIZONTAL_NO_DATA && cmpTimeUs(now, horizontal.receivedAtUs) >= MICOVIO_ODOMETRY_TIMEOUT_US) {
         horizontalStatus = MICOVIO_HORIZONTAL_STALE;
+#ifdef USE_MICOVIO_POSHOLD
+        pendingCount = 0;
+#endif
     }
 }
 
@@ -252,6 +228,7 @@ static void acceptFrame(void)
         const bool senderChanged = odometry.info.payloadLength &&
             (info.systemId != odometry.info.systemId || info.componentId != odometry.info.componentId);
         const uint64_t previousSensorTime = odometry.info.payloadLength ? odometry.message.time_usec : 0;
+        const bool sameSequence = odometry.info.payloadLength && info.sequence == odometry.info.sequence;
         const uint8_t previousReset = odometry.message.reset_counter;
         const micoVioHorizontal_t previous = horizontal;
         mavlink_msg_odometry_decode(&message, &odometry.message);
@@ -260,32 +237,35 @@ static void acceptFrame(void)
         const bool clockRestarted = sensorTime && sensorTime < previousSensorTime;
         expireHorizontal(info.receivedAtUs);
         micoVioHorizontalStatus_e status = updateHorizontal(senderChanged || clockRestarted);
-        // Retransmitting one stamped observation cannot keep a frozen pose fresh.
-        const bool duplicate = !senderChanged && sensorTime && sensorTime == previousSensorTime && previousReset == odometry.message.reset_counter;
+        const bool duplicate = !senderChanged && previousReset == odometry.message.reset_counter &&
+            sensorTime == previousSensorTime && (sensorTime || sameSequence);
         if (duplicate) {
             horizontal.receivedAtUs = previous.receivedAtUs;
-            if (status == MICOVIO_HORIZONTAL_VALID && (horizontalStatus == MICOVIO_HORIZONTAL_STALE ||
-                info.receivedAtUs - previous.receivedAtUs >= MICOVIO_ODOMETRY_TIMEOUT_US)) {
-                status = MICOVIO_HORIZONTAL_STALE;
-            }
-        }
-        if (status == MICOVIO_HORIZONTAL_VALID) {
-            if (duplicate && horizontalStatus == MICOVIO_HORIZONTAL_VALID) {
-                // A repeated stamp cannot revise the pose used for control.
+            if (status == MICOVIO_HORIZONTAL_VALID) {
+                // A retransmission cannot refresh, revive or revise the pose used for control.
+                status = horizontalStatus;
                 horizontal.northCm = previous.northCm;
                 horizontal.eastCm = previous.eastCm;
                 horizontal.yawDeciDegrees = previous.yawDeciDegrees;
             }
-            const bool clockChanged = (sensorTime != 0) != (previousSensorTime != 0);
-            const bool sensorGap = sensorTime > previousSensorTime && sensorTime - previousSensorTime >= MICOVIO_ODOMETRY_TIMEOUT_US;
-            const bool newBaseline = horizontalStatus != MICOVIO_HORIZONTAL_VALID || clockChanged || sensorGap;
-            updatePositionRate(sensorTime, &previous, newBaseline);
-            if (newBaseline || (previous.positionRateValid && !horizontal.positionRateValid)) {
-                ++horizontalEpoch;
-            }
+        }
+        const bool clockChanged = (sensorTime != 0) != (previousSensorTime != 0);
+        const bool sensorGap = sensorTime > previousSensorTime && sensorTime - previousSensorTime >= MICOVIO_ODOMETRY_TIMEOUT_US;
+        const bool newReference = status == MICOVIO_HORIZONTAL_VALID &&
+            (horizontalStatus != MICOVIO_HORIZONTAL_VALID || clockChanged || sensorGap);
+        if (newReference) {
+            ++horizontalEpoch;
         }
         horizontal.referenceEpoch = horizontalEpoch;
         horizontalStatus = status;
+#ifdef USE_MICOVIO_POSHOLD
+        if (newReference || status != MICOVIO_HORIZONTAL_VALID) {
+            pendingCount = 0;
+        }
+        if (status == MICOVIO_HORIZONTAL_VALID && !duplicate) {
+            queueHorizontal();
+        }
+#endif
         stats.odometryFrames++;
     }
     blackboxMicoVioLogPacket(info.receivedAtUs, wire, wireLength);

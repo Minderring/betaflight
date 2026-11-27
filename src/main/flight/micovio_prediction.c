@@ -20,26 +20,38 @@
 #ifdef USE_MICOVIO_POSHOLD
 
 #include "common/encoding.h"
-#include "flight/imu.h"
 #include "flight/micovio_prediction.h"
-#include "sensors/acceleration.h"
 
-// At 100 Hz this covers 50 ms of observation delay plus the 250 ms RX timeout.
+// At 100 Hz this spans both the fixed lag and the 250 ms input timeout.
 #define IMU_HISTORY_LENGTH 40U
+#define OBSERVATION_WARMUP_US 50000
+#define INITIAL_VELOCITY_VARIANCE 10000.0f // Unknown starting velocity, 100 cm/s standard deviation.
 
 typedef struct {
     timeUs_t timeUs;
-    vector2_t accel; // cm/s², Betaflight's horizontal E,N axes
-    float heading;   // radians clockwise about the vertical, independent of HEADFREE
+    vector2_t accel; // FC earth-frame horizontal acceleration (E,N), cm/s²
+    float heading;   // radians clockwise from the FC north axis
 } imuSample_t;
 
 static imuSample_t history[IMU_HISTORY_LENGTH];
 static unsigned newest;
 static unsigned count;
 
+// The estimator's local East and North filters hold the posterior at fusedAt.
+// All position observations are consumed exactly once, in receive-time order.
+static bool initialized;
+static bool velocityReady;
+static uint32_t epoch;
+static timeUs_t initializedAt;
+static timeUs_t fusedAt;
+static float headingOffset; // VIO local north minus FC north, expressed as yaw offset
+static float sinOffset;
+static float cosOffset;
+
 void micoVioResetImuHistory(void)
 {
     count = 0;
+    initialized = false;
 }
 
 static float wrapPi(float angle)
@@ -53,11 +65,9 @@ static float wrapPi(float angle)
     return angle;
 }
 
-static void recordImu(timeUs_t now)
+void micoVioRecordImu(timeUs_t now, float accelEast, float accelNorth, float headingRad)
 {
-    const float noseNorth = rMat.m[NWU_N][X];
-    const float noseEast = -rMat.m[NWU_W][X];
-    if (!acc.isAccelUpdatedAtLeastOnce || sq(noseNorth) + sq(noseEast) < 1e-6f) {
+    if (!isFiniteFloat(accelEast) || !isFiniteFloat(accelNorth) || !isFiniteFloat(headingRad)) {
         micoVioResetImuHistory();
         return;
     }
@@ -71,76 +81,125 @@ static void recordImu(timeUs_t now)
         }
     }
     newest = (newest + 1) % IMU_HISTORY_LENGTH;
-    imuSample_t *s = &history[newest];
-    s->timeUs = now;
-    s->heading = atan2_approx(noseEast, noseNorth);
-    float up;
-    getLinearAccelENU(&s->accel.v[ENU_E], &s->accel.v[ENU_N], &up);
+    history[newest] = (imuSample_t){ .timeUs = now, .accel = {{accelEast, accelNorth}}, .heading = headingRad };
     count = MIN(count + 1, IMU_HISTORY_LENGTH);
 }
 
-bool micoVioPredictHorizontal(timeUs_t now, const micoVioHorizontal_t *observation, positionEstimate3d_t *estimate, float *yawDeciDegrees)
+// Find the IMU sample at or immediately before a time in the buffer.
+static bool findSample(timeUs_t time, unsigned *index)
 {
-    estimate->isValidXY = false;
-    recordImu(now); // Keep history warm before mode entry and across VIO dropouts.
-    if (!observation || !observation->positionRateValid || count < 2 || cmpTimeUs(now, observation->receivedAtUs) < 0) {
+    if (!count || cmpTimeUs(time, history[newest].timeUs) > 0) {
         return false;
     }
+    unsigned i = newest;
+    for (unsigned n = 0; n < count; n++) {
+        if (cmpTimeUs(time, history[i].timeUs) >= 0) {
+            *index = i;
+            return true;
+        }
+        i = (i + IMU_HISTORY_LENGTH - 1) % IMU_HISTORY_LENGTH;
+    }
+    return false;
+}
+
+static float intervalFraction(timeUs_t time, const imuSample_t *left, const imuSample_t *right)
+{
+    return (float)cmpTimeUs(time, left->timeUs) / cmpTimeUs(right->timeUs, left->timeUs);
+}
+
+// Advance state AND covariance across the actual IMU intervals. Split intervals
+// at observation boundaries, linearly interpolating acceleration within each.
+static bool predictTo(positionKalman_t *east, positionKalman_t *north, timeUs_t from, timeUs_t to)
+{
+    unsigned i;
+    if (!findSample(from, &i) || cmpTimeUs(to, from) < 0) {
+        return false;
+    }
+    while (cmpTimeUs(to, from) > 0) {
+        const imuSample_t *left = &history[i];
+        i = (i + 1) % IMU_HISTORY_LENGTH;
+        const imuSample_t *right = &history[i];
+        const timeUs_t end = cmpTimeUs(to, right->timeUs) < 0 ? to : right->timeUs;
+        const float middle = 0.5f * (intervalFraction(from, left, right) + intervalFraction(end, left, right));
+        const float accE = left->accel.x + middle * (right->accel.x - left->accel.x);
+        const float accN = left->accel.y + middle * (right->accel.y - left->accel.y);
+        const float dt = cmpTimeUs(end, from) * 1e-6f;
+        kalmanPredict(east, dt, cosOffset * accE + sinOffset * accN);
+        kalmanPredict(north, dt, cosOffset * accN - sinOffset * accE);
+        from = end;
+    }
+    return true;
+}
+
+bool micoVioFusePosition(const micoVioHorizontal_t *observation, positionKalman_t *east, positionKalman_t *north, float qAccel)
+{
     const timeUs_t observedAt = observation->receivedAtUs - MICOVIO_OBSERVATION_DELAY_US;
-    unsigned before = newest;
-    unsigned remaining = count;
-    while (cmpTimeUs(history[before].timeUs, observedAt) > 0) {
-        if (--remaining == 0) {
+    unsigned before;
+    if (!count || cmpTimeUs(history[newest].timeUs, observation->receivedAtUs) < 0 || !findSample(observedAt, &before)) {
+        return false;
+    }
+
+    if (initialized && epoch == observation->referenceEpoch) {
+        if (cmpTimeUs(observedAt, fusedAt) < 0) {
             return false;
         }
-        before = (before + IMU_HISTORY_LENGTH - 1) % IMU_HISTORY_LENGTH;
+        initialized = predictTo(east, north, fusedAt, observedAt);
+    } else {
+        initialized = false;
     }
 
-    // Replay only the interval from this observation to this control tick.
-    // A reused UART frame always starts again from its original state.
+    if (initialized) {
+        kalmanUpdatePosition(east, observation->eastCm, MICOVIO_POSITION_VARIANCE_CM2);
+        kalmanUpdatePosition(north, observation->northCm, MICOVIO_POSITION_VARIANCE_CM2);
+        velocityReady |= cmpTimeUs(observedAt, initializedAt) >= OBSERVATION_WARMUP_US;
+    } else {
+        // First pose anchors an unknown-speed state. Subsequent position residuals
+        // constrain velocity via the upstream filter's position/velocity covariance.
+        kalmanInit(east, observation->eastCm, 0.0f, MICOVIO_POSITION_VARIANCE_CM2, INITIAL_VELOCITY_VARIANCE, qAccel);
+        kalmanInit(north, observation->northCm, 0.0f, MICOVIO_POSITION_VARIANCE_CM2, INITIAL_VELOCITY_VARIANCE, qAccel);
+        initializedAt = observedAt;
+        velocityReady = false;
+        initialized = true;
+        epoch = observation->referenceEpoch;
+    }
+
     const imuSample_t *left = &history[before];
-    unsigned next = (before + 1) % IMU_HISTORY_LENGTH;
-    const imuSample_t *right = &history[next];
-    const float fraction = (float)cmpTimeUs(observedAt, left->timeUs) / cmpTimeUs(right->timeUs, left->timeUs);
-    const float headingAtObservation = left->heading + fraction * wrapPi(right->heading - left->heading);
-    vector2_t accel;
-    for (unsigned i = 0; i < 2; i++) {
-        accel.v[i] = left->accel.v[i] + fraction * (right->accel.v[i] - left->accel.v[i]);
+    float heading = left->heading;
+    if (before != newest) {
+        const imuSample_t *right = &history[(before + 1) % IMU_HISTORY_LENGTH];
+        heading += intervalFraction(observedAt, left, right) * wrapPi(right->heading - left->heading);
     }
-    vector2_t deltaPos = {0}, deltaVel = {0};
-    timeUs_t from = observedAt;
-    for (;;) {
-        right = &history[next];
-        const float dt = cmpTimeUs(right->timeUs, from) * 1e-6f;
-        for (unsigned i = 0; i < 2; i++) {
-            // Exact increments for linear acceleration between the IMU samples.
-            deltaPos.v[i] += dt * (deltaVel.v[i] + dt * (2.0f * accel.v[i] + right->accel.v[i]) / 6.0f);
-            deltaVel.v[i] += 0.5f * dt * (accel.v[i] + right->accel.v[i]);
-        }
-        if (next == newest) {
-            break;
-        }
-        accel = right->accel;
-        from = right->timeUs;
-        next = (next + 1) % IMU_HISTORY_LENGTH;
-    }
-
-    // The two local north axes need not agree. Align them at the time of this
-    // VIO sample. Use only the subsequent change in FC heading for current yaw.
-    const float vioHeading = DECIDEGREES_TO_RADIANS(observation->yawDeciDegrees);
-    const float headingOffset = wrapPi(vioHeading - headingAtObservation);
-    float sinOffset, cosOffset;
+    headingOffset = wrapPi(DECIDEGREES_TO_RADIANS(observation->yawDeciDegrees) - heading);
     sincosf_approx(headingOffset, &sinOffset, &cosOffset);
-    const float dt = cmpTimeUs(now, observedAt) * 1e-6f;
-    // The velocity at the observation comes from the local position history.
-    estimate->position.x = observation->eastCm + dt * observation->eastPositionRateCms + cosOffset * deltaPos.x + sinOffset * deltaPos.y;
-    estimate->position.y = observation->northCm + dt * observation->northPositionRateCms + cosOffset * deltaPos.y - sinOffset * deltaPos.x;
-    estimate->velocity.x = observation->eastPositionRateCms + cosOffset * deltaVel.x + sinOffset * deltaVel.y;
-    estimate->velocity.y = observation->northPositionRateCms + cosOffset * deltaVel.y - sinOffset * deltaVel.x;
+    fusedAt = observedAt;
+    return true;
+}
+
+bool micoVioProjectEstimate(const positionKalman_t *east, const positionKalman_t *north, positionEstimate3d_t *estimate, float *yawDeciDegrees)
+{
+    if (!initialized || !velocityReady) {
+        return false;
+    }
+    // Keep the historical posterior intact. Control always reads the state at
+    // the newest IMU time, including any residual corrected at the fusion horizon.
+    positionKalman_t currentEast = *east;
+    positionKalman_t currentNorth = *north;
+    if (!predictTo(&currentEast, &currentNorth, fusedAt, history[newest].timeUs)) {
+        return false;
+    }
     *yawDeciDegrees = DEGREES_TO_DECIDEGREES(RADIANS_TO_DEGREES(wrapPi(history[newest].heading + headingOffset)));
-    estimate->isValidXY = isFiniteFloat(estimate->position.x) && isFiniteFloat(estimate->position.y)
-        && isFiniteFloat(estimate->velocity.x) && isFiniteFloat(estimate->velocity.y) && isFiniteFloat(*yawDeciDegrees);
-    return estimate->isValidXY;
+    if (!isFiniteFloat(currentEast.x[0]) || !isFiniteFloat(currentEast.x[1])
+        || !isFiniteFloat(currentNorth.x[0]) || !isFiniteFloat(currentNorth.x[1]) || !isFiniteFloat(*yawDeciDegrees)) {
+        initialized = false;
+        return false;
+    }
+    estimate->position.x = kalmanGetPosition(&currentEast);
+    estimate->position.y = kalmanGetPosition(&currentNorth);
+    estimate->velocity.x = kalmanGetVelocity(&currentEast);
+    estimate->velocity.y = kalmanGetVelocity(&currentNorth);
+    const float xyVariance = 0.5f * (kalmanGetPositionVariance(&currentEast) + kalmanGetPositionVariance(&currentNorth));
+    estimate->trustXY = 1.0f / (1.0f + xyVariance / 10000.0f);
+    return true;
 }
 
 #endif

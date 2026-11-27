@@ -189,15 +189,15 @@ static void sensorUpdate(void)
     rescueState.sensor.isHeadingOK = imuIsHeadingValid();
     rescueState.sensor.gpsHealthy = gpsIsHealthy();
 
-rescueState.sensor.currentAltitudeCm = getAltitudeCmControl();
+    rescueState.sensor.currentAltitudeCm = getAltitudeCmControl();
 
-rescueState.sensor.positionXYAvailable = positionEstimatorIsValidXY();
-if (rescueState.sensor.positionXYAvailable) {
-    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
-    rescueState.sensor.currentPositionV  = *(const vector2_t *)&est->position.v;
-    rescueState.sensor.currentVelocityV  = *(const vector2_t *)&est->velocity.v;
-    rescueState.sensor.previousPositionV = rescueState.sensor.currentPositionV;
-}
+    const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
+    rescueState.sensor.positionXYAvailable = est->isValidXY;
+    if (rescueState.sensor.positionXYAvailable) {
+        rescueState.sensor.currentPositionV = *(const vector2_t *)&est->position.v;
+        rescueState.sensor.currentVelocityV = *(const vector2_t *)&est->velocity.v;
+        rescueState.sensor.previousPositionV = rescueState.sensor.currentPositionV;
+    }
     rescueState.sensor.distanceToHomeCm = vector2Norm(&rescueState.sensor.currentPositionV);
     rescueState.sensor.velocityCmS =vector2Norm(&rescueState.sensor.currentVelocityV); // only for debugs
 

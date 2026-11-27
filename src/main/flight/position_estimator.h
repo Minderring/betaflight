@@ -28,7 +28,8 @@
 #include "io/gps.h"
 
 // Unified position estimate from Kalman-filter sensor fusion.
-// All values in local ENU (East-North-Up) centimeters, zeroed at arm point.
+// GPS uses ENU relative to the armed origin. MicoVIO uses its own fixed local
+// Y (east slot) and X (north slot), with its matching local yaw for control.
 typedef struct positionEstimate3d_s {
     vector3_t position;        // cm, ENU
     vector3_t velocity;        // cm/s, ENU
@@ -41,6 +42,10 @@ typedef struct positionEstimate3d_s {
 void getLinearAccelENU(float *accelEast, float *accelNorth, float *accelUp); // cm/s² in the FC earth frame
 void positionEstimatorInit(void);
 void positionEstimatorUpdate(void);
+#ifdef USE_MICOVIO_POSHOLD
+// Metadata for the current local-frame XY state returned by positionEstimatorGetEstimate().
+bool positionEstimatorGetMicoVio(timeUs_t now, float *yawDeciDegrees, int *ageMs, uint32_t *epoch);
+#endif
 
 // Request XY fusion (normally automatic from armed state / sensors / modes).
 // May re-initialize kfEast/kfNorth when transitioning to enabled; disabling stops prediction only.
@@ -48,6 +53,12 @@ void positionEstimatorEnableXY(bool enable);
 
 // Read the unified estimate
 const positionEstimate3d_t *positionEstimatorGetEstimate(void);
+// For GPS rescue and geographic missions, even while a local visual hold is selected.
+#ifdef USE_MICOVIO_POSHOLD
+const positionEstimate3d_t *positionEstimatorGetNavigationEstimate(void);
+#else
+static inline const positionEstimate3d_t *positionEstimatorGetNavigationEstimate(void) { return positionEstimatorGetEstimate(); }
+#endif
 
 float positionEstimatorGetAltitudeCm(void);
 float positionEstimatorGetAltitudeDerivative(void);

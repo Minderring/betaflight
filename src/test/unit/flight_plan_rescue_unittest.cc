@@ -90,7 +90,6 @@ bool g_stubGpsOriginSet;
 timeUs_t g_stubMicros;
 
 positionEstimate3d_t g_stubEstimate;
-bool g_stubValidXY;
 bool g_stubBelowLandingAltitude;
 
 int g_disarmCalls;
@@ -179,7 +178,7 @@ const positionEstimate3d_t *positionEstimatorGetEstimate(void)
 
 bool positionEstimatorIsValidXY(void)
 {
-    return g_stubValidXY;
+    return g_stubEstimate.isValidXY;
 }
 
 bool positionNavHasActiveTarget(void)
@@ -269,7 +268,7 @@ protected:
         g_stubMicros = 0;
 
         memset(&g_stubEstimate, 0, sizeof(g_stubEstimate));
-        g_stubValidXY = true;
+        g_stubEstimate.isValidXY = true;
         g_stubBelowLandingAltitude = true;
         g_altitudeArrivalRequired = false;
         g_disarmCalls = 0;

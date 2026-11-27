@@ -40,7 +40,6 @@
 #include "drivers/time.h"
 #include "fc/rc_modes.h"
 #include "flight/micovio_prediction.h"
-#include "io/micovio.h"
 #endif
 
 #include "pg/pos_hold.h"
@@ -83,7 +82,6 @@ bool posHoldGetVioPrediction(positionEstimate3d_t *est, float *yawDeciDegrees, i
 void posHoldInit(void)
 {
 #ifdef USE_MICOVIO_POSHOLD
-    micoVioResetImuHistory();
     predictedVio.estimate.isValidXY = false;
 #endif
     posHold.deadband = posHoldConfig()->deadband * 0.01f;
@@ -177,12 +175,13 @@ void updatePosHold(timeUs_t currentTimeUs)
 {
 #ifdef USE_MICOVIO_POSHOLD
     if (posHoldUsesMicoVio()) {
-        const micoVioHorizontal_t *sample;
-        const bool valid = micoVioGetHorizontal(currentTimeUs, &sample) == MICOVIO_HORIZONTAL_VALID;
-        if (micoVioPredictHorizontal(currentTimeUs, valid ? sample : NULL, &predictedVio.estimate, &predictedVio.yawDeciDegrees)) {
+        if (positionEstimatorGetMicoVio(currentTimeUs, &predictedVio.yawDeciDegrees, &predictedVio.ageMs, &predictedVio.epoch)) {
+            // Snapshot the upstream XY estimate at the control tick so Blackbox
+            // and positionControlLocal report and use exactly the same state.
+            predictedVio.estimate = *positionEstimatorGetEstimate();
             predictedVio.updatedAtUs = currentTimeUs;
-            predictedVio.ageMs = (cmpTimeUs(currentTimeUs, sample->receivedAtUs) + MICOVIO_OBSERVATION_DELAY_US) / 1000;
-            predictedVio.epoch = sample->referenceEpoch;
+        } else {
+            predictedVio.estimate.isValidXY = false;
         }
         if (FLIGHT_MODE(POS_HOLD_MODE) && useMicoVio()) {
             updateMicoVioHold();
@@ -190,7 +189,6 @@ void updatePosHold(timeUs_t currentTimeUs)
         }
     } else {
         predictedVio.estimate.isValidXY = false;
-        micoVioResetImuHistory();
     }
     posHoldVioModeExited();
 #else
@@ -254,11 +252,15 @@ bool posHoldFailure(void) {
 bool posHoldReady(void) {
 #ifdef USE_MICOVIO_POSHOLD
     if (useMicoVio()) {
-        const micoVioHorizontal_t *sample;
         const timeUs_t now = micros();
-        return micoVioGetHorizontal(now, &sample) == MICOVIO_HORIZONTAL_VALID && sample->positionRateValid && posHoldVioAltitudeReady()
-            && predictedVio.estimate.isValidXY && predictedVio.epoch == sample->referenceEpoch
-            && cmpTimeUs(now, predictedVio.updatedAtUs) <= MICOVIO_IMU_MAX_GAP_US;
+        float yawDeciDegrees;
+        int ageMs;
+        uint32_t epoch;
+        // RX can run between estimator and controller ticks. Verify that the
+        // estimator still accepts the reference used by the last control tick.
+        return predictedVio.estimate.isValidXY && cmpTimeUs(now, predictedVio.updatedAtUs) <= MICOVIO_IMU_MAX_GAP_US
+            && posHoldVioAltitudeReady() && positionEstimatorGetMicoVio(now, &yawDeciDegrees, &ageMs, &epoch)
+            && predictedVio.epoch == epoch;
     }
 #endif
     return sensorsOk();

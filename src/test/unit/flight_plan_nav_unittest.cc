@@ -83,7 +83,6 @@ bool g_stubGpsOriginSet;
 timeUs_t g_stubMicros;
 
 positionEstimate3d_t g_stubEstimate;
-bool g_stubValidXY;
 bool g_stubBelowLandingAltitude;
 
 int g_disarmCalls;
@@ -168,7 +167,7 @@ const positionEstimate3d_t *positionEstimatorGetEstimate(void)
 
 bool positionEstimatorIsValidXY(void)
 {
-    return g_stubValidXY;
+    return g_stubEstimate.isValidXY;
 }
 
 bool positionNavHasActiveTarget(void)
@@ -254,7 +253,7 @@ protected:
         g_stubMicros = 0;
 
         memset(&g_stubEstimate, 0, sizeof(g_stubEstimate));
-        g_stubValidXY = true;
+        g_stubEstimate.isValidXY = true;
         g_stubBelowLandingAltitude = true;
         g_altitudeArrivalRequired = false;
         g_disarmCalls = 0;
@@ -1174,7 +1173,7 @@ TEST_F(FlightPlanNavSafetyTest, EstimatorInvalidAbortsMission)
 {
     engageDistantLeg();
 
-    g_stubValidXY = false;
+    g_stubEstimate.isValidXY = false;
     flightPlanNavUpdate(g_stubMicros + 10'000);
 
     EXPECT_EQ(flightPlanNavGetState(), FP_NAV_ABORTED);
@@ -1271,11 +1270,11 @@ TEST_F(FlightPlanNavSafetyTest, CourseDisagreementOffCommandDoesNotTrip)
 TEST_F(FlightPlanNavSafetyTest, AbortReasonClearsOnReEngage)
 {
     engageDistantLeg();
-    g_stubValidXY = false;
+    g_stubEstimate.isValidXY = false;
     flightPlanNavUpdate(g_stubMicros + 10'000);
     ASSERT_EQ(flightPlanNavGetAbortReason(), FP_ABORT_ESTIMATOR);
 
-    g_stubValidXY = true;
+    g_stubEstimate.isValidXY = true;
     flightPlanNavDisengage();
     flightPlanNavEngage();
     EXPECT_EQ(flightPlanNavGetAbortReason(), FP_ABORT_NONE);

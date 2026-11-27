@@ -6117,6 +6117,9 @@ RAM_CODE static void cliStatus(const char *cmdName, char *cmdline)
     cliPrintLinef("MicoVIO: %s %s 921600, distance=%u odometry=%u frameErrors=%u sequenceGaps=%u",
         vioPort ? serialName(vioPort->identifier, invalidName) : "NO PORT", vio->portOpen ? "RX" : "CLOSED",
         vio->distanceFrames, vio->odometryFrames, vio->frameErrors, vio->sequenceGaps);
+#ifdef USE_MICOVIO_POSHOLD
+    cliPrintLinef("  Horizontal pose queue drops: %u", vio->horizontalQueueDrops);
+#endif
     const micoVioDistance_t *range = micoVioDistance();
     if (range) {
         cliPrintLinef("  DISTANCE_SENSOR: %u cm, orientation=%u signal_quality=%u age=%u ms",

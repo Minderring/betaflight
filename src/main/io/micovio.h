@@ -56,16 +56,12 @@ typedef struct {
     // Rotated ODOMETRY twist, for logging only. NAN when unusable.
     float northVelocityCms;
     float eastVelocityCms;
-    // Local velocity derived solely from the horizontal position history.
-    float northPositionRateCms;
-    float eastPositionRateCms;
     float yawDeciDegrees; // Signed, clockwise from local X, within +/-1800.
-    timeUs_t receivedAtUs; // FC time of the observation, excluding timestamped duplicates.
+    timeUs_t receivedAtUs; // FC reception time of this distinct observation.
     uint32_t referenceEpoch; // Changes on recovery, even if control missed the invalid frame.
     int8_t quality;
     uint8_t resetCounter;
     uint8_t sequence;
-    bool positionRateValid;
 } micoVioHorizontal_t;
 
 // These values are part of the Blackbox log format.
@@ -84,6 +80,9 @@ typedef struct {
     uint32_t odometryFrames;
     uint32_t frameErrors;
     uint32_t sequenceGaps; // Inferred missing sequence numbers on the same sender stream.
+#ifdef USE_MICOVIO_POSHOLD
+    uint32_t horizontalQueueDrops; // Oldest pending poses displaced before the estimator ran.
+#endif
     bool portOpen;
 } micoVioStats_t;
 
@@ -95,5 +94,10 @@ const micoVioDistance_t *micoVioDistance(void);
 const micoVioOdometry_t *micoVioOdometry(void);
 // Always returns a snapshot pointer; only VALID has usable coordinates.
 micoVioHorizontalStatus_e micoVioGetHorizontal(timeUs_t now, const micoVioHorizontal_t **sample);
+
+#ifdef USE_MICOVIO_POSHOLD
+// Consume each distinct pose once, oldest first. Invalidation discards pending poses.
+bool micoVioPopHorizontal(micoVioHorizontal_t *out);
+#endif
 
 #endif // USE_MICOVIO

@@ -40,6 +40,10 @@
 #include "flight/position_filter.h"
 #include "flight/position.h"
 
+#ifdef USE_MICOVIO_POSHOLD
+#include "flight/micovio_prediction.h"
+#endif
+
 #include "sensors/acceleration.h"
 #include "sensors/sensors.h"
 
@@ -190,6 +194,25 @@ static timeUs_t lastZMeasurementUs = 0;
 
 static sensorCalEntry_t zCal[CAL_Z_COUNT];
 
+#ifdef USE_MICOVIO_POSHOLD
+// One persistent upstream horizontal Kalman pair per reference frame. GPS rescue
+// and missions always retain their geographic origin, IMU prediction and fixes.
+static struct {
+    positionKalman_t east;
+    positionKalman_t north;
+    positionEstimate3d_t estimate;
+    float yawDeciDegrees;
+    uint32_t epoch;
+    timeUs_t receivedAtUs;
+    timeUs_t updatedAtUs;
+} vio;
+
+static bool useMicoVioEstimate(void)
+{
+    return posHoldUsesMicoVio() && !FLIGHT_MODE(AUTOPILOT_MODE | GPS_RESCUE_MODE);
+}
+#endif
+
 #ifdef USE_GPS
 static uint16_t gpsStamp = 0;
 static gpsLocation_t armLocationGps;
@@ -242,6 +265,10 @@ void positionEstimatorInit(void)
     estimate.isValidZ = false;
 
     xyEnabled = false;
+#ifdef USE_MICOVIO_POSHOLD
+    vio.estimate = (positionEstimate3d_t){0};
+    micoVioResetImuHistory();
+#endif
     lastXYMeasurementUs = 0;
     lastZMeasurementUs = 0;
 
@@ -616,6 +643,54 @@ static void crossCalibrateOffsets(sensorCalEntry_t *sources, int count, float kf
     }
 }
 
+#ifdef USE_MICOVIO_POSHOLD
+static void updateMicoVioXY(timeUs_t now, float accelEast, float accelNorth)
+{
+    const float noseNorth = rMat.m[NWU_N][X];
+    const float noseEast = -rMat.m[NWU_W][X];
+    if (acc.isAccelUpdatedAtLeastOnce && sq(noseNorth) + sq(noseEast) >= 1e-6f) {
+        micoVioRecordImu(now, accelEast, accelNorth, atan2_approx(noseEast, noseNorth));
+    } else {
+        micoVioResetImuHistory();
+    }
+
+    const micoVioHorizontal_t *latest;
+    vio.estimate.isValidXY = false;
+    if (micoVioGetHorizontal(now, &latest) != MICOVIO_HORIZONTAL_VALID) {
+        return;
+    }
+    micoVioHorizontal_t observation;
+    while (micoVioPopHorizontal(&observation)) {
+        if (observation.referenceEpoch == latest->referenceEpoch
+            && micoVioFusePosition(&observation, &vio.east, &vio.north, qaccelXY)) {
+            vio.epoch = observation.referenceEpoch;
+            vio.receivedAtUs = observation.receivedAtUs;
+        }
+    }
+    if (vio.epoch == latest->referenceEpoch && vio.receivedAtUs == latest->receivedAtUs
+        && micoVioProjectEstimate(&vio.east, &vio.north, &vio.estimate, &vio.yawDeciDegrees)) {
+        vio.estimate.isValidXY = true;
+        vio.updatedAtUs = now;
+    }
+}
+
+bool positionEstimatorGetMicoVio(timeUs_t now, float *yawDeciDegrees, int *ageMs, uint32_t *epoch)
+{
+    const micoVioHorizontal_t *latest;
+    if (!useMicoVioEstimate() || !vio.estimate.isValidXY
+        || cmpTimeUs(now, vio.updatedAtUs) > MICOVIO_IMU_MAX_GAP_US
+        || micoVioGetHorizontal(now, &latest) != MICOVIO_HORIZONTAL_VALID || latest->referenceEpoch != vio.epoch) {
+        return false;
+    }
+    *yawDeciDegrees = vio.yawDeciDegrees;
+    // Control logs age at the instant it consumes this estimate; the state
+    // itself was predicted to the most recent estimator IMU tick.
+    *ageMs = (cmpTimeUs(now, vio.receivedAtUs) + MICOVIO_OBSERVATION_DELAY_US) / 1000;
+    *epoch = vio.epoch;
+    return true;
+}
+#endif
+
 void positionEstimatorUpdate(void)
 {
     const timeUs_t nowUs = micros();
@@ -629,6 +704,16 @@ void positionEstimatorUpdate(void)
     // Compute earth-frame linear acceleration from IMU
     float accelEast, accelNorth, accelUp;
     getLinearAccelENU(&accelEast, &accelNorth, &accelUp);
+
+#ifdef USE_MICOVIO_POSHOLD
+    if (posHoldUsesMicoVio()) {
+        // The local and geographic filters never combine measurements from different frames.
+        updateMicoVioXY(nowUs, accelEast, accelNorth);
+    } else {
+        vio.estimate.isValidXY = false;
+        micoVioResetImuHistory();
+    }
+#endif
 
     // Z-axis: always runs (for altitude hold, OSD, vario).
     // While disarmed, predict with zero acceleration so covariance continues to evolve
@@ -681,10 +766,29 @@ void positionEstimatorUpdate(void)
     const float xyVar = (kalmanGetPositionVariance(&kfEast) + kalmanGetPositionVariance(&kfNorth)) * 0.5f;
     estimate.trustXY = 1.0f / (1.0f + xyVar / 10000.0f);
     estimate.trustZ = 1.0f / (1.0f + kalmanGetPositionVariance(&kfUp) / 10000.0f);
+#ifdef USE_MICOVIO_POSHOLD
+    // There is one vertical estimate common to both horizontal references.
+    vio.estimate.position.z = estimate.position.z;
+    vio.estimate.velocity.z = estimate.velocity.z;
+    vio.estimate.trustZ = estimate.trustZ;
+    vio.estimate.isValidZ = estimate.isValidZ;
+#endif
 }
+
+#ifdef USE_MICOVIO_POSHOLD
+const positionEstimate3d_t *positionEstimatorGetNavigationEstimate(void)
+{
+    return &estimate;
+}
+#endif
 
 const positionEstimate3d_t *positionEstimatorGetEstimate(void)
 {
+#ifdef USE_MICOVIO_POSHOLD
+    if (useMicoVioEstimate()) {
+        return &vio.estimate;
+    }
+#endif
     return &estimate;
 }
 
@@ -700,7 +804,7 @@ float positionEstimatorGetAltitudeDerivative(void)
 
 bool positionEstimatorIsValidXY(void)
 {
-    return estimate.isValidXY;
+    return positionEstimatorGetEstimate()->isValidXY;
 }
 
 bool positionEstimatorIsValidZ(void)
@@ -710,7 +814,7 @@ bool positionEstimatorIsValidZ(void)
 
 float positionEstimatorGetTrustXY(void)
 {
-    return estimate.trustXY;
+    return positionEstimatorGetEstimate()->trustXY;
 }
 
 bool positionEstimatorIsHeadingRequired(void)
@@ -761,6 +865,11 @@ void positionEstimatorResetZ(void)
 
 void positionEstimatorResetXY(void)
 {
+#ifdef USE_MICOVIO_POSHOLD
+    micoVioResetImuHistory();
+    vio.estimate.isValidXY = false;
+    vio.estimate.trustXY = 0;
+#endif
     kalmanInit(&kfEast, 0.0f, 0.0f, INITIAL_POS_VAR, INITIAL_VEL_VAR, Q_ACCEL_XY);
     kalmanInit(&kfNorth, 0.0f, 0.0f, INITIAL_POS_VAR, INITIAL_VEL_VAR, Q_ACCEL_XY);
     estimate.position.v[ENU_E] = 0.0f;

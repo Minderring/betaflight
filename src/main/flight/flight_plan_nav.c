@@ -362,7 +362,7 @@ static bool dispatchWaypoint(void)
     // marks them optional) — the target is the current position at the
     // waypoint's altitude.
     if (effective.type == WAYPOINT_TYPE_TAKEOFF) {
-        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
         targetEnuM.v[ENU_E] = est->position.v[ENU_E] * 0.01f;
         targetEnuM.v[ENU_N] = est->position.v[ENU_N] * 0.01f;
     }
@@ -385,7 +385,7 @@ static bool dispatchWaypoint(void)
     // remaining leg is effectively zero to avoid div-by-near-zero.
     if (fp.delayActive) {
         const float delaySec = fp.delayDurationDs * 0.1f;
-        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
         const vector3_t legVec = {.v = {
             [ENU_E] = targetEnuM.v[ENU_E] - est->position.v[ENU_E] * 0.01f,
             [ENU_N] = targetEnuM.v[ENU_N] - est->position.v[ENU_N] * 0.01f,
@@ -814,7 +814,7 @@ static float landingDescentRateCmS(void)
 
 static void startLanding(timeUs_t currentTimeUs, float targetEastM, float targetNorthM)
 {
-    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+    const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
     const vector3_t targetM = {.v = {
         [ENU_E] = targetEastM,
         [ENU_N] = targetNorthM,
@@ -832,7 +832,7 @@ static void startLanding(timeUs_t currentTimeUs, float targetEastM, float target
 
 static void updateLanding(timeUs_t currentTimeUs)
 {
-    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+    const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
     const float verticalVelocityCmS = est->velocity.v[ENU_U];
     const float commandedDescentCmS = MAX(FP_LANDING_MIN_RATE_MPS * 100.0f, landingDescentRateCmS());
 
@@ -909,7 +909,7 @@ static void injectReturnHomePlan(timeUs_t currentTimeUs)
     };
 
     if (!flightPlanNavInjectPlan(plan, ARRAYLEN(plan))) {
-        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
         startLanding(currentTimeUs, est->position.v[ENU_E] * 0.01f, est->position.v[ENU_N] * 0.01f);
     }
 }
@@ -1068,7 +1068,7 @@ static void checkGeofence(timeUs_t currentTimeUs)
     if (cfg->geofenceAction == AP_GEOFENCE_RTH) {
         injectReturnHomePlan(currentTimeUs);
     } else {
-        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
         startLanding(currentTimeUs, est->position.v[ENU_E] * 0.01f, est->position.v[ENU_N] * 0.01f);
     }
 }
@@ -1115,7 +1115,7 @@ static void startHoldPattern(const waypoint_t *wp)
     } else {
         // Start the carrot at the vehicle's azimuth from the centre so the
         // first move is outward onto the ring, not a dash across it
-        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
         fp.patternPhaseRad = atan2_approx(est->position.v[ENU_N] * 0.01f - fp.patternCentreM.v[ENU_N],
                                           est->position.v[ENU_E] * 0.01f - fp.patternCentreM.v[ENU_E]);
     }
@@ -1469,7 +1469,7 @@ void flightPlanNavUpdate(timeUs_t currentTimeUs)
     }
 
     if (fp.state == FP_NAV_TARGETING || fp.state == FP_NAV_HOLDING) {
-        if (!positionEstimatorIsValidXY()) {
+        if (!positionEstimatorGetNavigationEstimate()->isValidXY) {
             abortMission(FP_ABORT_ESTIMATOR);
             return;
         }
@@ -1490,7 +1490,7 @@ void flightPlanNavUpdate(timeUs_t currentTimeUs)
     }
 
     if (fp.state == FP_NAV_TARGETING) {
-        const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+        const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
         if (fp.legIsPassGate) {
             updateLegCarrot(dtS, currentTimeUs, est);   // marches the carrot, owns gate advance + sanity
         } else {
@@ -1512,7 +1512,7 @@ void flightPlanNavUpdate(timeUs_t currentTimeUs)
                 // plain hold rather than orbit an unknown centre.
                 fp.patternPending = false;
             } else {
-                const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+                const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
                 const float hSpeedMps = sqrtf(sq(est->velocity.v[ENU_E]) + sq(est->velocity.v[ENU_N])) * 0.01f;
                 if (hSpeedMps < FP_PATTERN_START_SPEED_MPS
                     || cmpTimeUs(currentTimeUs, fp.holdStartUs) >= (timeDelta_t)FP_PATTERN_START_TIMEOUT_US) {
@@ -1562,7 +1562,7 @@ float flightPlanNavGetDistanceToWaypointM(void)
         return -1.0f;
     }
     vector3_t deltaM;
-    navWaypointDeltaEnuM(positionEstimatorGetEstimate(), &deltaM);
+    navWaypointDeltaEnuM(positionEstimatorGetNavigationEstimate(), &deltaM);
     return vector3Norm(&deltaM);
 }
 
@@ -1572,7 +1572,7 @@ int32_t flightPlanNavGetBearingToWaypointDeciDeg(void)
         return -1;
     }
     vector3_t deltaM;
-    navWaypointDeltaEnuM(positionEstimatorGetEstimate(), &deltaM);
+    navWaypointDeltaEnuM(positionEstimatorGetNavigationEstimate(), &deltaM);
     // Compass bearing: 0 = north, growing clockwise. ENU east/north maps to
     // atan2(E, N); wrap into [0, 3600) deci-degrees.
     int32_t deciDeg = lrintf(atan2_approx(deltaM.v[ENU_E], deltaM.v[ENU_N]) * (1800.0f / M_PIf));
@@ -1588,7 +1588,7 @@ uint16_t flightPlanNavGetEtaSeconds(void)
     if (!fp.active || !positionNavHasActiveTarget()) {
         return 0;
     }
-    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+    const positionEstimate3d_t *est = positionEstimatorGetNavigationEstimate();
     const float speedMps = sqrtf(sq(est->velocity.v[ENU_E]) + sq(est->velocity.v[ENU_N])) * 0.01f;
     if (speedMps < 0.5f) {
         return 0;

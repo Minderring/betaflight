@@ -15,7 +15,6 @@
  * along with Betaflight. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <float.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -77,13 +76,16 @@ extern "C" {
     static micoVioHorizontal_t mockVio;
     static micoVioHorizontalStatus_e mockVioStatus;
     static bool mockVioHeightReady;
-    static vector3_t mockAccelENU;
-    matrix33_t rMat;
-    void getLinearAccelENU(float *east, float *north, float *up)
+    bool positionEstimatorGetMicoVio(timeUs_t now, float *yaw, int *ageMs, uint32_t *epoch)
     {
-        *east = mockAccelENU.v[ENU_E];
-        *north = mockAccelENU.v[ENU_N];
-        *up = mockAccelENU.v[ENU_U];
+        if (!posHoldUsesMicoVio() || FLIGHT_MODE(GPS_RESCUE_MODE | AUTOPILOT_MODE)
+            || !testEstimate.isValidXY || mockVioStatus != MICOVIO_HORIZONTAL_VALID) {
+            return false;
+        }
+        *yaw = mockVio.yawDeciDegrees;
+        *ageMs = 50 + cmpTimeUs(now, mockVio.receivedAtUs) / 1000;
+        *epoch = mockVio.referenceEpoch;
+        return true;
     }
     timeUs_t micros(void) { return mockNowUs; }
     micoVioHorizontalStatus_e micoVioGetHorizontal(timeUs_t now, const micoVioHorizontal_t **sample)
@@ -245,25 +247,14 @@ protected:
         mockVioHeightReady = true;
         mockNowUs = 100000;
         mockVio = {};
-        mockVio.positionRateValid = true;
-        // Every control test receives an unusable ODOMETRY twist.
-        mockVio.eastVelocityCms = NAN;
-        mockVio.northVelocityCms = FLT_MAX;
-        mockVio.eastCm = 1234;
-        mockVio.northCm = -876;
-        mockVio.receivedAtUs = mockNowUs;
         mockImuHeadingValid = false;
-        mockAccelENU = {};
-        acc.isAccelUpdatedAtLeastOnce = true;
-        acc.dev.acc_1G_rec = 1.0f / 2048.0f;
-        setImuHeading(0);
+        mockVio.receivedAtUs = mockNowUs;
         posHoldInit();
         updatePosHold(mockNowUs); // Fully exit the previous test's mode.
         previousCutoff = autopilotConfig()->positionCutoff;
         autopilotConfigMutable()->positionCutoff = 30; // Board default is 3 Hz.
-        initAndSettleAt(0, 0, 1800); // Deliberately different IMU yaw and estimate.
-        testEstimate.isValidXY = false;
-        step(8); // Populate IMU history while the pilot is still in manual flight.
+        initAndSettleAt(1234, -876, 1800); // FC yaw differs from the visual reference.
+        step();
         flightModeFlags = POS_HOLD_MODE;
     }
 
@@ -284,171 +275,19 @@ protected:
             updatePosHold(mockNowUs);
         }
     }
-
-    void setImuHeading(float degreesClockwise)
-    {
-        // rMat maps body to NWU, where clockwise heading is negative rotation about Up.
-        const float c = cosf(degreesClockwise * RAD);
-        const float s = sinf(degreesClockwise * RAD);
-        rMat = {};
-        rMat.m[NWU_N][X] = c;
-        rMat.m[NWU_W][X] = -s;
-        rMat.m[NWU_N][Y] = s;
-        rMat.m[NWU_W][Y] = c;
-        rMat.m[NWU_U][Z] = 1;
-    }
 };
 
-TEST_F(MicoVioPosHoldTest, PropagatesDelayedPositionAndVelocityFromTheOriginalObservationOnEveryTick)
+TEST_F(MicoVioPosHoldTest, ReadsVelocityFromTheUnifiedEstimate)
 {
-    mockVio.yawDeciDegrees = 900; // IMU north is VIO east.
-    mockVio.eastPositionRateCms = 80;
-    mockVio.northPositionRateCms = -20;
-    mockAccelENU.v[ENU_N] = 400;
-    mockAccelENU.v[ENU_U] = 700; // Vertical motion must not enter the horizontal prediction.
-    step(8);
+    mockVio.eastVelocityCms = 1000;
+    mockVio.northVelocityCms = -500;
+    testEstimate.velocity.x = -8.0f;
+    testEstimate.velocity.y = 12.0f;
     debugMode = DEBUG_AUTOPILOT_STOP;
-    mockVio.receivedAtUs = mockNowUs + 4000; // Arrives between two control ticks.
-    const timeUs_t received = mockVio.receivedAtUs;
-    positionEstimate3d_t estimate;
-    float yaw;
-    int ageMs;
-    for (int i = 0; i < 2; ++i) {
-        mockNowUs += 10000;
-        updatePosHold(mockNowUs); // No second VIO frame.
-        ASSERT_TRUE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-        const int expectedAgeMs = 56 + 10 * i;
-        const float dt = expectedAgeMs * 0.001f;
-        EXPECT_EQ(ageMs, expectedAgeMs);
-        EXPECT_NEAR(estimate.position.x, mockVio.eastCm + 80 * dt + 200 * dt * dt, 0.03f);
-        EXPECT_NEAR(estimate.position.y, mockVio.northCm - 20 * dt, 0.03f);
-        EXPECT_NEAR(estimate.velocity.x, 80 + 400 * dt, 0.13f);
-        EXPECT_NEAR(estimate.velocity.y, -20, 0.13f);
-        EXPECT_NEAR(yaw, 900, 1);
-        EXPECT_FALSE(estimate.isValidZ);
-        EXPECT_EQ(debug[0], lrintf(-estimate.velocity.x)); // The controller consumes the prediction.
-        EXPECT_EQ(mockVio.receivedAtUs, received);
-        EXPECT_FLOAT_EQ(mockVio.eastPositionRateCms, 80);
-    }
-}
-
-TEST_F(MicoVioPosHoldTest, WaitsForPositionDerivedVelocityBeforeEngagingOrReacquiring)
-{
     step();
-    ASSERT_TRUE(posHoldReady());
     ASSERT_TRUE(isAutopilotInControl());
-
-    mockVio.positionRateValid = false;
-    // The RX task may check readiness before the next controller tick.
-    EXPECT_FALSE(posHoldReady());
-    step();
-    EXPECT_FALSE(isAutopilotInControl());
-    positionEstimate3d_t estimate;
-    float yaw;
-    int ageMs;
-    EXPECT_FALSE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-
-    mockVio.eastCm += 1000;
-    mockVio.referenceEpoch++;
-    mockVio.positionRateValid = true;
-    step();
-    EXPECT_TRUE(posHoldReady());
-    EXPECT_TRUE(isAutopilotInControl());
-    EXPECT_NEAR(autopilotAngle[AI_ROLL], 0, 0.1f);
-}
-
-TEST_F(MicoVioPosHoldTest, PropagatesVisualHeadingThroughTheImuWrap)
-{
-    flightModeFlags = 0;
-    mockVio.yawDeciDegrees = 1790;
-    setImuHeading(176);
-    step(8);
-    for (int i = 1; i <= 5; ++i) {
-        setImuHeading(176 + 2 * i);
-        step();
-    }
-    positionEstimate3d_t estimate;
-    float yaw;
-    int ageMs;
-    ASSERT_TRUE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-    EXPECT_EQ(ageMs, 50);
-    EXPECT_NEAR(remainderf(yaw - 1890, 3600), 0, 1);
-    EXPECT_FALSE(isAutopilotInControl());
-}
-
-TEST_F(MicoVioPosHoldTest, UsesOnlyInertialMotionAfterTheObservation)
-{
-    mockVio.eastCm = 0;
-    // One impulse before the measurement, another 30 ms before the current tick.
-    mockAccelENU.v[ENU_E] = -1600;
-    step();
-    mockAccelENU.v[ENU_E] = 0;
-    step(5);
-    mockAccelENU.v[ENU_E] = 1000;
-    step();
-    mockAccelENU.v[ENU_E] = 0;
-    step(3);
-    positionEstimate3d_t estimate;
-    float yaw;
-    int ageMs;
-    ASSERT_TRUE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-    EXPECT_EQ(ageMs, 50);
-    EXPECT_NEAR(estimate.velocity.x, 10.0f, 0.05f);
-    EXPECT_NEAR(estimate.position.x, 0.30f, 0.06f);
-}
-
-TEST_F(MicoVioPosHoldTest, DropsIncompleteHistoryAndReanchorsWhenItRecovers)
-{
-    step(8);
-    mockVio.eastCm += 100;
-    step(100);
-    ASSERT_LT(autopilotAngle[AI_ROLL], -1.0f);
-
-    mockNowUs += 400000;
-    mockVio.receivedAtUs = mockNowUs;
-    mockVio.eastCm += 1200;
-    updatePosHold(mockNowUs);
-    positionEstimate3d_t estimate;
-    float yaw;
-    int ageMs;
-    EXPECT_FALSE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-    EXPECT_FALSE(isAutopilotInControl());
-    EXPECT_FLOAT_EQ(autopilotAngle[AI_ROLL], 0);
-    step(10);
-    EXPECT_TRUE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-    EXPECT_TRUE(isAutopilotInControl());
-    EXPECT_NEAR(autopilotAngle[AI_ROLL], 0, 0.1f);
-
-    mockVioStatus = MICOVIO_HORIZONTAL_STALE;
-    step();
-    EXPECT_FALSE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-    EXPECT_FALSE(isAutopilotInControl());
-}
-
-TEST_F(MicoVioPosHoldTest, RejectsOverflowInPredictedLocalPosition)
-{
-    mockVio.eastCm = FLT_MAX;
-    mockVio.eastPositionRateCms = FLT_MAX;
-    step();
-    EXPECT_FALSE(posHoldReady());
-    EXPECT_FALSE(isAutopilotInControl());
-}
-
-TEST_F(MicoVioPosHoldTest, PredictsAcrossFlightClockRollover)
-{
-    flightModeFlags = 0;
-    mockNowUs = UINT32_MAX - 75000;
-    mockVio.receivedAtUs = mockNowUs;
-    mockVio.eastPositionRateCms = 100;
-    posHoldInit();
-    updatePosHold(mockNowUs);
-    step(9); // The delayed observation precedes rollover, the control tick follows it.
-    positionEstimate3d_t estimate;
-    float yaw;
-    int ageMs;
-    ASSERT_TRUE(posHoldGetVioPrediction(&estimate, &yaw, &ageMs));
-    EXPECT_EQ(ageMs, 50);
-    EXPECT_NEAR(estimate.position.x, mockVio.eastCm + 5, 0.01f);
+    EXPECT_EQ(debug[0], 8);
+    EXPECT_EQ(debug[1], -12);
 }
 
 TEST_F(MicoVioPosHoldTest, EastPositionErrorFollowsVisualYawThroughRightTurn)
@@ -459,7 +298,7 @@ TEST_F(MicoVioPosHoldTest, EastPositionErrorFollowsVisualYawThroughRightTurn)
     EXPECT_NEAR(autopilotAngle[AI_ROLL], 0, 0.1f);
     EXPECT_NEAR(autopilotAngle[AI_PITCH], 0, 0.1f);
 
-    mockVio.eastCm += 100;
+    testEstimate.position.x += 100;
     step(100);
     EXPECT_LT(autopilotAngle[AI_ROLL], -1.0f); // Facing north: lean left.
     EXPECT_NEAR(autopilotAngle[AI_PITCH], 0, 0.1f);
@@ -482,15 +321,12 @@ TEST_F(MicoVioPosHoldTest, StickAndVelocityFeedbackUseTheSameVisualAxes)
     EXPECT_NEAR(autopilotAngle[AI_ROLL], 0, 0.1f);
 
     simulatedStickPitch = 0;
-    mockVio.eastPositionRateCms = 100;
+    testEstimate.velocity.x = 100;
     step(10);
     EXPECT_EQ(debug[0], 0);
     EXPECT_LT(autopilotAngle[AI_PITCH], -1.0f);
     EXPECT_NEAR(autopilotAngle[AI_ROLL], 0, 0.1f);
-    // The previous 100 cm/s observation was 50 ms old. Report the stopped
-    // position at its predicted location, so this test keeps the lock point fixed.
-    mockVio.eastCm += 5;
-    mockVio.eastPositionRateCms = 0;
+    testEstimate.velocity.x = 0;
     step(200);
     EXPECT_NEAR(autopilotAngle[AI_PITCH], 0, 0.2f);
 }
@@ -498,7 +334,7 @@ TEST_F(MicoVioPosHoldTest, StickAndVelocityFeedbackUseTheSameVisualAxes)
 TEST_F(MicoVioPosHoldTest, RejectsUnavailableInputsAndCapturesTheNewReferenceOnRecovery)
 {
     step(100);
-    mockVio.northCm -= 100;
+    testEstimate.position.y -= 100;
     step(100);
     ASSERT_GT(autopilotAngle[AI_PITCH], 1.0f);
     mockVioHeightReady = false;
@@ -517,7 +353,7 @@ TEST_F(MicoVioPosHoldTest, RejectsUnavailableInputsAndCapturesTheNewReferenceOnR
     EXPECT_FALSE(posHoldFailure());
     flightModeFlags = POS_HOLD_MODE;
 
-    mockVio.northCm += 2500;
+    testEstimate.position.y += 2500;
     mockVioStatus = MICOVIO_HORIZONTAL_VALID;
     step(100);
     EXPECT_TRUE(isAutopilotInControl());
@@ -525,7 +361,7 @@ TEST_F(MicoVioPosHoldTest, RejectsUnavailableInputsAndCapturesTheNewReferenceOnR
 
     // Reset and recovery can take place between two control task invocations.
     mockVio.referenceEpoch++;
-    mockVio.eastCm += 1000;
+    testEstimate.position.x += 1000;
     step(100);
     EXPECT_TRUE(isAutopilotInControl());
     EXPECT_NEAR(autopilotAngle[AI_ROLL], 0, 0.1f);
@@ -535,6 +371,7 @@ TEST_F(MicoVioPosHoldTest, RejectsUnavailableInputsAndCapturesTheNewReferenceOnR
 TEST_F(MicoVioPosHoldTest, GpsOnlyStillRequiresTheEstimatorAndTheFlightControllerHeading)
 {
     posHoldConfigMutable()->positionSource = POSHOLD_SOURCE_GPS_ONLY;
+    testEstimate.isValidXY = false;
     EXPECT_FALSE(posHoldReady());
     testEstimate.isValidXY = true;
     EXPECT_FALSE(posHoldReady());
@@ -552,17 +389,19 @@ TEST_F(MicoVioPosHoldTest, GpsOnlyStillRequiresTheEstimatorAndTheFlightControlle
 TEST_F(MicoVioPosHoldTest, RescueBypassesTheLocalReferenceAndReturnCapturesAFreshPoint)
 {
     step(100);
-    mockVio.eastCm += 100;
+    testEstimate.position.x += 100;
     step(100);
     ASSERT_LT(autopilotAngle[AI_ROLL], -1.0f);
 
     flightModeFlags = GPS_RESCUE_MODE;
+    testEstimate.isValidXY = false;
     EXPECT_FALSE(posHoldReady()); // No valid global estimate or heading.
     step();
     EXPECT_FALSE(isAutopilotInControl());
     EXPECT_FLOAT_EQ(autopilotAngle[AI_ROLL], 0);
 
-    mockVio.eastCm += 100;
+    testEstimate.position.x += 100;
+    testEstimate.isValidXY = true;
     flightModeFlags = POS_HOLD_MODE;
     step();
     EXPECT_TRUE(isAutopilotInControl());

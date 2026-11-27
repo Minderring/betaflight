@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
+#include <deque>
 
 extern "C" {
 #include "platform.h"
@@ -20,12 +21,16 @@ extern "C" {
 #include "flight/position_estimator.h"
 
 #include "io/gps.h"
+#include "io/micovio.h"
+#include "pg/autopilot.h"
+#include "pg/pos_hold.h"
 
 #include "sensors/acceleration.h"
 #include "sensors/barometer.h"
 #include "sensors/rangefinder.h"
 #include "sensors/sensors.h"
 
+PG_REGISTER(autopilotConfig_t, autopilotConfig, PG_AUTOPILOT, 0);
 PG_REGISTER(positionConfig_t, positionConfig, PG_POSITION, 0);
 }
 
@@ -56,6 +61,26 @@ const timeUs_t *rangefinderGetLatestSampleTimeUs(void) { return rfSampleTime; }
 float getBaroAltitude(void) { return baroAltCm; }
 
 timeUs_t micros(void) { return fakeMicros; }
+
+static std::deque<micoVioHorizontal_t> visionFrames;
+static micoVioHorizontal_t latestVision;
+static micoVioHorizontalStatus_e visionStatus;
+
+micoVioHorizontalStatus_e micoVioGetHorizontal(timeUs_t, const micoVioHorizontal_t **sample)
+{
+    *sample = &latestVision;
+    return visionStatus;
+}
+
+bool micoVioPopHorizontal(micoVioHorizontal_t *out)
+{
+    if (visionFrames.empty()) {
+        return false;
+    }
+    *out = visionFrames.front();
+    visionFrames.pop_front();
+    return true;
+}
 
 bool gpsHasNewData(uint16_t *gpsStamp)
 {
@@ -103,6 +128,12 @@ protected:
         gpsSol.llh.altCm = 100.0f;
         gpsSol.dop.pdop = 100; // pDOP 1.0
 
+        visionFrames.clear();
+        latestVision = {};
+        visionStatus = MICOVIO_HORIZONTAL_NO_DATA;
+        flightModeFlags = 0;
+        posHoldConfigMutable()->positionSource = POSHOLD_SOURCE_GPS_ONLY;
+        autopilotConfigMutable()->positionA = 30;
         stateFlags = GPS_FIX;
         armingFlags = ARMED;
         fakeMicros = 0;
@@ -280,3 +311,145 @@ TEST_F(PositionEstimatorTest, EastThrustProducesPositiveEastVelocity)
     EXPECT_GT(positionEstimatorGetEstimate()->velocity.v[ENU_E], 0.0f);
 }
 
+
+class MicoVioEstimatorTest : public PositionEstimatorTest {
+protected:
+    void SetUp() override
+    {
+        PositionEstimatorTest::SetUp();
+        posHoldConfigMutable()->positionSource = POSHOLD_SOURCE_MICOVIO;
+        acc.isAccelUpdatedAtLeastOnce = true;
+        // Keep GPS valid and grossly inconsistent, so accidental cross-frame fusion is visible.
+        gpsSol.velned.velE = 2000;
+        latestVision.eastCm = 17.0f;
+        latestVision.northCm = -23.0f;
+        latestVision.eastVelocityCms = NAN;
+        latestVision.northVelocityCms = 9000.0f;
+        visionStatus = MICOVIO_HORIZONTAL_VALID;
+    }
+
+    void tick(bool newFrame = true)
+    {
+        fakeMicros += 10000;
+        if (newFrame) {
+            latestVision.receivedAtUs = fakeMicros;
+            latestVision.sequence++;
+            visionFrames.push_back(latestVision);
+        }
+        positionEstimatorUpdate();
+    }
+
+    void settle()
+    {
+        for (unsigned i = 0; i < 200; i++) {
+            tick();
+        }
+        ASSERT_TRUE(positionEstimatorIsValidXY());
+    }
+};
+
+TEST_F(MicoVioEstimatorTest, CorrectsSharedPositionAndVelocityOncePerDelayedPose)
+{
+    settle();
+    const auto *estimate = positionEstimatorGetEstimate();
+    EXPECT_NEAR(estimate->position.x, 17, 0.01f);
+    EXPECT_NEAR(estimate->velocity.y, 0, 0.01f);
+
+    latestVision.eastCm += 5.07f;
+    tick();
+    const float correctedVelocity = estimate->velocity.x;
+    const float correctedPosition = estimate->position.x;
+    EXPECT_GT(correctedVelocity, 0.0f);
+    EXPECT_LT(correctedVelocity, 5.07f / 0.02f);
+    EXPECT_GT(correctedPosition, 17.0f);
+    EXPECT_LT(correctedPosition, latestVision.eastCm);
+    for (int i = 0; i < 3; ++i) {
+        tick(false);
+    }
+    EXPECT_NEAR(estimate->velocity.x, correctedVelocity, 0.002f);
+    EXPECT_NEAR(estimate->position.x, correctedPosition + 0.03f * correctedVelocity, 0.005f);
+    EXPECT_NEAR(estimate->velocity.y, 0, 0.01f);
+}
+
+TEST_F(MicoVioEstimatorTest, AppliesEachPoseAtItsTimestampAndPredictsToNowWithImu)
+{
+    latestVision.yawDeciDegrees = 900; // FC north is east in the VIO reference.
+    settle();
+    const float dt = 0.01f;
+    const float acceleration = 120.0f;
+    acc.accADC.x = acceleration / 980.665f;
+
+    for (unsigned i = 1; i <= 150; ++i) {
+        // New position still describes the craft 50 ms ago.
+        const float observedTime = fmaxf(0.0f, i * dt - 0.05f);
+        latestVision.eastCm = 17.0f + 0.5f * acceleration * observedTime * observedTime;
+        tick();
+    }
+    const auto *estimate = positionEstimatorGetEstimate();
+    EXPECT_NEAR(estimate->position.x, 17.0f + 0.5f * acceleration * 1.5f * 1.5f, 0.5f);
+    EXPECT_NEAR(estimate->velocity.x, acceleration * 1.5f, 0.6f);
+    EXPECT_NEAR(estimate->velocity.y, 0.0f, 0.02f);
+}
+
+TEST_F(MicoVioEstimatorTest, ResetsLocalHistoryAcrossEpochsImuGapsAndClockWrap)
+{
+    fakeMicros = UINT32_MAX - 160000;
+    settle();
+    latestVision.referenceEpoch++;
+    latestVision.eastCm += 1000;
+    tick();
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+    settle();
+    EXPECT_NEAR(positionEstimatorGetEstimate()->position.x, latestVision.eastCm, 0.01f);
+    EXPECT_NEAR(positionEstimatorGetEstimate()->velocity.x, 0.0f, 0.01f);
+    fakeMicros += 400000;
+    tick();
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+    settle();
+    visionStatus = MICOVIO_HORIZONTAL_BAD_QUALITY;
+    tick(false);
+    EXPECT_FALSE(positionEstimatorIsValidXY());
+}
+
+TEST_F(MicoVioEstimatorTest, UsesVisualYawAndInertialYawChangeAcrossNorth)
+{
+    setRMatFromEuler(0, 0, -176);
+    latestVision.yawDeciDegrees = 1790;
+    settle();
+    for (int i = 1; i <= 5; ++i) {
+        setRMatFromEuler(0, 0, -(176.0f + 2.0f * i));
+        tick();
+    }
+    float yaw;
+    int age;
+    uint32_t epoch;
+    ASSERT_TRUE(positionEstimatorGetMicoVio(fakeMicros, &yaw, &age, &epoch));
+    EXPECT_EQ(age, 50);
+    EXPECT_NEAR(remainderf(yaw - 1890, 3600), 0, 1);
+}
+
+TEST_F(MicoVioEstimatorTest, KeepsTheVisualReferenceOutOfGpsRescue)
+{
+    settle();
+    gpsLocation_t origin;
+    ASSERT_TRUE(positionEstimatorGetGpsOrigin(&origin));
+    const auto *geo = positionEstimatorGetNavigationEstimate();
+    ASSERT_TRUE(geo->isValidXY);
+    ASSERT_GT(geo->velocity.x, 100.0f);
+    EXPECT_NEAR(positionEstimatorGetEstimate()->velocity.x, 0.0f, 0.01f);
+    // The navigation task can run immediately after the mode flag changes.
+    for (const auto mode : {GPS_RESCUE_MODE, AUTOPILOT_MODE}) {
+        flightModeFlags = mode;
+        EXPECT_TRUE(positionEstimatorGetGpsOrigin(&origin));
+        ASSERT_TRUE(positionEstimatorGetEstimate()->isValidXY);
+        EXPECT_FLOAT_EQ(positionEstimatorGetEstimate()->velocity.x, geo->velocity.x);
+        float yaw;
+        int age;
+        uint32_t epoch;
+        EXPECT_FALSE(positionEstimatorGetMicoVio(fakeMicros, &yaw, &age, &epoch));
+        tick();
+        flightModeFlags = 0;
+        ASSERT_TRUE(positionEstimatorGetEstimate()->isValidXY);
+        EXPECT_NEAR(positionEstimatorGetEstimate()->position.x, latestVision.eastCm, 0.01f);
+    }
+}
