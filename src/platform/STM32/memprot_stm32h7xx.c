@@ -50,21 +50,9 @@ mpuRegion_t mpuRegions[] = {
 #endif
 #ifdef USE_DMA_RAM
     {
-        // DMA transmit buffer in D2 SRAM1
-        // Reading needs cache coherence operation
-        .start      = (uint32_t)&dmaram_start,
-        .end        = (uint32_t)&dmaram_end,
-        .size       = 0,  // Size determined by ".end"
-        .perm       = MPU_REGION_FULL_ACCESS,
-        .exec       = MPU_INSTRUCTION_ACCESS_ENABLE,
-        .shareable  = MPU_ACCESS_SHAREABLE,
-        .cacheable  = MPU_ACCESS_CACHEABLE,
-        .bufferable = MPU_ACCESS_NOT_BUFFERABLE,
-    },
-    {
         // A region in AXI RAM accessible from SDIO internal DMA.
         //
-        // Left cached, unlike dmaram above: its users do their own cache maintenance
+        // Left cached, unlike dmaram below: its users do their own cache maintenance
         // so that they can read the buffers back at cached speed. DShot bitbang in
         // particular walks its input buffer repeatedly to decode telemetry.
         .start      = (uint32_t)&dmarwaxi_start,
@@ -75,6 +63,21 @@ mpuRegion_t mpuRegions[] = {
         .shareable  = MPU_ACCESS_NOT_SHAREABLE,
         .cacheable  = MPU_ACCESS_CACHEABLE,
         .bufferable = MPU_ACCESS_NOT_BUFFERABLE,
+    },
+    {
+        // Uncached DMA buffers (SPI gyro, UART, DShot, FATFS) in AXI RAM.
+        // Give it a higher region number than dmarwaxi so it stays shareable/uncached
+        // where the two rounded MPU windows overlap, and trim unused subregions so
+        // adjacent AXI RAM stays cached.
+        .start      = (uint32_t)&dmaram_start,
+        .end        = (uint32_t)&dmaram_end,
+        .size       = 0,  // Size determined by ".end"
+        .perm       = MPU_REGION_FULL_ACCESS,
+        .exec       = MPU_INSTRUCTION_ACCESS_ENABLE,
+        .shareable  = MPU_ACCESS_SHAREABLE,
+        .cacheable  = MPU_ACCESS_CACHEABLE,
+        .bufferable = MPU_ACCESS_NOT_BUFFERABLE,
+        .trimSubregions = 1,
     },
     {
         // BDMA buffers in D3 SRAM4, for the D3 domain peripherals (SPI6)

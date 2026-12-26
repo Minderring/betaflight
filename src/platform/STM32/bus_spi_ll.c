@@ -906,8 +906,8 @@ FAST_CODE void spiSequenceStart(const extDevice_t *dev)
             if ((checkSegment->u.buffers.rxData) &&
                 // DTCM can't be accessed by DMA1/2 on the H7
                 (IS_DTCM(checkSegment->u.buffers.rxData) ||
-                 // Memory declared as DMA_RAM will have an address between &_dmaram_start__ and &_dmaram_end__
-                 (((checkSegment->u.buffers.rxData < &_dmaram_start__) || (checkSegment->u.buffers.rxData >= &_dmaram_end__)) &&
+                 // Memory outside the uncached DMA RAM range needs cache-line alignment and length
+                 (!isDmaramUncached(checkSegment->u.buffers.rxData, checkSegment->len) &&
                  (((uint32_t)checkSegment->u.buffers.rxData & (CACHE_LINE_SIZE - 1)) || (checkSegment->len & (CACHE_LINE_SIZE - 1)))))) {
                 dmaSafe = false;
                 break;

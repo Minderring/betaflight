@@ -43,6 +43,8 @@ SD_CardType_t SD_CardType;
 
 static timeMs_t mockTimeMs;
 static SD_Error_t mockInitStatus;
+static SD_Error_t mockStartReadStatus;
+static SD_Error_t mockStartWriteStatus;
 static SD_Error_t mockReadStatus;
 static SD_Error_t mockWriteStatus;
 static bool mockCardReady;
@@ -102,7 +104,7 @@ SD_Error_t SD_GetCardInfo(void)
 
 SD_Error_t SD_ReadBlocks_DMA(uint64_t, uint32_t *, uint32_t, uint32_t)
 {
-    return SD_OK;
+    return mockStartReadStatus;
 }
 
 SD_Error_t SD_CheckRead(void)
@@ -113,7 +115,7 @@ SD_Error_t SD_CheckRead(void)
 
 SD_Error_t SD_WriteBlocks_DMA(uint64_t, uint32_t *, uint32_t, uint32_t)
 {
-    return SD_OK;
+    return mockStartWriteStatus;
 }
 
 SD_Error_t SD_CheckWrite(void)
@@ -144,6 +146,8 @@ protected:
         sdcard.pendingOperation.callback = operationComplete;
         mockTimeMs = 1000;
         mockInitStatus = SD_OK;
+        mockStartReadStatus = SD_OK;
+        mockStartWriteStatus = SD_OK;
         mockReadStatus = SD_OK;
         mockWriteStatus = SD_OK;
         mockCardReady = true;
@@ -356,4 +360,40 @@ TEST_F(SdcardSdioTest, FailedCsdReadRetriesOnNextPoll)
     failCsdRead = false;
     EXPECT_TRUE(sdcardSdioVTable.sdcard_poll());
     EXPECT_EQ(SDCARD_STATE_READY, sdcard.state);
+}
+
+TEST_F(SdcardSdioTest, RejectedReadStartDoesNotInvokeStaleCallback)
+{
+    sdcard.state = SDCARD_STATE_READY;
+    mockStartReadStatus = SD_ERROR;
+
+    EXPECT_FALSE(sdcardSdioVTable.sdcard_readBlock(9, buffer, operationComplete, 0));
+    EXPECT_EQ(0u, callbackCalls);
+    EXPECT_EQ(1u, initCalls);
+    EXPECT_EQ(SDCARD_STATE_RESET, sdcard.state);
+}
+
+TEST_F(SdcardSdioTest, RejectedWriteStartDoesNotInvokeCallback)
+{
+    sdcard.state = SDCARD_STATE_READY;
+    mockStartWriteStatus = SD_ERROR;
+
+    EXPECT_EQ(SDCARD_OPERATION_FAILURE,
+        sdcardSdioVTable.sdcard_writeBlock(9, buffer, operationComplete, 0));
+    EXPECT_EQ(0u, callbackCalls);
+    EXPECT_EQ(1u, initCalls);
+    EXPECT_EQ(SDCARD_STATE_RESET, sdcard.state);
+}
+
+TEST_F(SdcardSdioTest, TimeoutHandlesMillisWraparound)
+{
+    mockTimeMs = std::numeric_limits<timeMs_t>::max() - 10;
+    sdcard.state = SDCARD_STATE_READING;
+    sdcard.operationStartTime = mockTimeMs;
+    mockReadStatus = SD_BUSY;
+
+    mockTimeMs += 20; // wraps past 0, elapsed = 20 ms < SDCARD_TIMEOUT_READ_MSEC
+    EXPECT_FALSE(sdcardSdioVTable.sdcard_poll());
+    EXPECT_EQ(SDCARD_STATE_READING, sdcard.state);
+    EXPECT_EQ(0u, initCalls);
 }

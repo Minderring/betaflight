@@ -208,16 +208,23 @@ static int8_t  STORAGE_IsWriteProtected (uint8_t lun)
 *******************************************************************************/
 static int8_t storageWaitForTransfer(SD_Error_t (*check)(void), uint32_t timeoutMs)
 {
+    const uint32_t start = getCycleCounter();
+    const uint32_t timeout = clockMicrosToCycles(timeoutMs * 1000U);
     SD_Error_t result;
     do {
         result = check();
+        if (result == SD_BUSY && getCycleCounter() - start >= timeout) {
+#if ENABLE_SDIO_ABORT_TRANSFER
+            SD_AbortTransfer();
+#endif
+            return -1;
+        }
     } while (result == SD_BUSY);
     if (result != SD_OK) {
         return -1;
     }
 
-    const uint32_t start = getCycleCounter();
-    const uint32_t timeout = clockMicrosToCycles(timeoutMs * 1000U);
+    const uint32_t stateStart = getCycleCounter();
     do {
         if (!sdcard_isInserted()) {
             return -1;
@@ -226,7 +233,7 @@ static int8_t storageWaitForTransfer(SD_Error_t (*check)(void), uint32_t timeout
             mscSetActive();
             return 0;
         }
-    } while (getCycleCounter() - start < timeout);
+    } while (getCycleCounter() - stateStart < timeout);
     return -1;
 }
 

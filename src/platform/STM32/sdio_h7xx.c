@@ -26,6 +26,7 @@
 /* Include(s) -------------------------------------------------------------------------------------------------------*/
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "platform.h"
@@ -46,11 +47,8 @@ typedef struct SD_Handle_s
 {
     uint32_t          CSD[4];           // SD card specific data table
     uint32_t          CID[4];           // SD card identification number table
-    volatile uint32_t RXCplt;          // SD RX Complete is equal 0 when no transfer
-    volatile uint32_t TXCplt;          // SD TX Complete is equal 0 when no transfer
-
-    uint32_t RXErrors;
-    uint32_t TXErrors;
+    volatile SD_Error_t readStatus;
+    volatile SD_Error_t writeStatus;
 } SD_Handle_t;
 
 SD_HandleTypeDef hsd1;
@@ -177,14 +175,14 @@ void HAL_SD_MspInit(SD_HandleTypeDef* hsd)
 
     if (sdioHardware->instance == SDMMC1) {
         __HAL_RCC_SDMMC1_CLK_DISABLE();
+        __HAL_RCC_SDMMC1_CLK_ENABLE();
         __HAL_RCC_SDMMC1_FORCE_RESET();
         __HAL_RCC_SDMMC1_RELEASE_RESET();
-        __HAL_RCC_SDMMC1_CLK_ENABLE();
     } else if (sdioHardware->instance == SDMMC2) {
         __HAL_RCC_SDMMC2_CLK_DISABLE();
+        __HAL_RCC_SDMMC2_CLK_ENABLE();
         __HAL_RCC_SDMMC2_FORCE_RESET();
         __HAL_RCC_SDMMC2_RELEASE_RESET();
-        __HAL_RCC_SDMMC2_CLK_ENABLE();
     }
 
     uint8_t is4BitWidth = sdioConfig()->use4BitWidth;
@@ -275,25 +273,23 @@ static SD_Error_t SD_DoInit(void)
     HAL_StatusTypeDef status;
 
     memset(&hsd1, 0, sizeof(hsd1));
+    SD_Handle.readStatus = SD_OK;
+    SD_Handle.writeStatus = SD_OK;
 
     hsd1.Instance = sdioHardware->instance;
 
-    hsd1.Init.ClockEdge = SDMMC_CLOCK_EDGE_RISING;
-    hsd1.Init.ClockPowerSave = SDMMC_CLOCK_POWER_SAVE_ENABLE;
+    hsd1.Init.ClockEdge = SDMMC_CLOCK_EDGE_FALLING;
+    hsd1.Init.ClockPowerSave = SDMMC_CLOCK_POWER_SAVE_DISABLE;
     if (sdioConfig()->use4BitWidth) {
         hsd1.Init.BusWide = SDMMC_BUS_WIDE_4B;
     } else {
         hsd1.Init.BusWide = SDMMC_BUS_WIDE_1B; // FIXME untested
     }
     hsd1.Init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_ENABLE;
-#if !defined(SDIO_CLOCK_DIV)
-# if defined(STM32H730xx)
-#  define SDIO_CLOCK_DIV 2  // 200Mhz / (2 * 2 ) = 50Mhz, used for "UltraHigh speed SD card" only, see    HAL_SD_ConfigWideBusOperation, SDMMC_HSpeed_CLK_DIV, SDMMC_NSpeed_CLK_DIV
-# else
-#  define SDIO_CLOCK_DIV 1  // 200Mhz / (2 * 1 ) = 100Mhz, used for "UltraHigh speed SD card" only, see    HAL_SD_ConfigWideBusOperation, SDMMC_HSpeed_CLK_DIV, SDMMC_NSpeed_CLK_DIV
-# endif
+#ifndef SDIO_CLOCK_DIV
+#define SDIO_CLOCK_DIV SDMMC_HSpeed_CLK_DIV
 #endif
- hsd1.Init.ClockDiv = SDIO_CLOCK_DIV;
+    hsd1.Init.ClockDiv = SDIO_CLOCK_DIV;
     status = HAL_SD_Init(&hsd1); // Will call HAL_SD_MspInit
 
     if (status != HAL_OK) {
@@ -550,72 +546,103 @@ SD_Error_t SD_Init(void)
 
 SD_Error_t SD_CheckWrite(void)
 {
-    if (SD_Handle.TXCplt != 0) return SD_BUSY;
-    return SD_OK;
+    return SD_Handle.writeStatus;
 }
 
 SD_Error_t SD_CheckRead(void)
 {
-    if (SD_Handle.RXCplt != 0) return SD_BUSY;
+    return SD_Handle.readStatus;
+}
+
+static uint32_t *sdReadBuffer;
+static int32_t sdReadSize;
+
+static void finishPendingRead(SD_Error_t status)
+{
+    if (SD_Handle.readStatus == SD_BUSY) {
+        // Discard lines the CPU may have fetched while IDMA owned the buffer.
+        SCB_InvalidateDCache_by_Addr(sdReadBuffer, sdReadSize);
+        SD_Handle.readStatus = status;
+    }
+}
+
+static void failPendingTransfer(void)
+{
+    finishPendingRead(SD_ERROR);
+    if (SD_Handle.writeStatus == SD_BUSY) {
+        SD_Handle.writeStatus = SD_ERROR;
+    }
+}
+
+static bool transferIsBusy(void)
+{
+    return SD_Handle.readStatus == SD_BUSY || SD_Handle.writeStatus == SD_BUSY;
+}
+
+void SD_AbortTransfer(void)
+{
+    if (transferIsBusy()) {
+        // The HAL disables IDMA before it checks whether the card accepts the stop command.
+        (void)HAL_SD_Abort(&hsd1);
+        failPendingTransfer();
+    }
+}
+
+static SD_Error_t checkTransferBuffer(const uint32_t *buffer, uint32_t blockSize, uint32_t blockCount)
+{
+    if (transferIsBusy()) {
+        return SD_BUSY;
+    }
+
+    if (!buffer || blockSize != 512 || !blockCount || blockCount > SDMMC_DLEN_DATALENGTH / blockSize) {
+        return SD_ERROR;
+    }
+
+    if ((uintptr_t)buffer & CACHE_LINE_MASK) {
+        return SD_ADDR_MISALIGNED;
+    }
+
     return SD_OK;
 }
 
 SD_Error_t SD_WriteBlocks_DMA(uint64_t WriteAddress, uint32_t *buffer, uint32_t BlockSize, uint32_t NumberOfBlocks)
 {
-    SD_Error_t ErrorState = SD_OK;
-    SD_Handle.TXCplt = 1;
-
-    if (BlockSize != 512) {
-        return SD_ERROR; // unsupported.
-    }
-
-    if ((uint32_t)buffer & 0x1f) {
-        return SD_ADDR_MISALIGNED;
+    const SD_Error_t status = checkTransferBuffer(buffer, BlockSize, NumberOfBlocks);
+    if (status != SD_OK) {
+        return status;
     }
 
     // Ensure the data is flushed to main memory
     SCB_CleanDCache_by_Addr(buffer, NumberOfBlocks * BlockSize);
 
-    HAL_StatusTypeDef status;
-    if ((status = HAL_SD_WriteBlocks_DMA(&hsd1, (uint8_t *)buffer, WriteAddress, NumberOfBlocks)) != HAL_OK) {
+    SD_Handle.writeStatus = SD_BUSY;
+    if (HAL_SD_WriteBlocks_DMA(&hsd1, (uint8_t *)buffer, WriteAddress, NumberOfBlocks) != HAL_OK) {
+        SD_Handle.writeStatus = SD_ERROR;
         return SD_ERROR;
     }
 
-    return ErrorState;
+    return SD_OK;
 }
-
-typedef struct {
-    uint32_t *buffer;
-    uint32_t BlockSize;
-    uint32_t NumberOfBlocks;
-} sdReadParameters_t;
-
-sdReadParameters_t sdReadParameters;
 
 SD_Error_t SD_ReadBlocks_DMA(uint64_t ReadAddress, uint32_t *buffer, uint32_t BlockSize, uint32_t NumberOfBlocks)
 {
-    SD_Error_t ErrorState = SD_OK;
-
-    if (BlockSize != 512) {
-        return SD_ERROR; // unsupported.
+    const SD_Error_t status = checkTransferBuffer(buffer, BlockSize, NumberOfBlocks);
+    if (status != SD_OK) {
+        return status;
     }
 
-    if ((uint32_t)buffer & 0x1f) {
-        return SD_ADDR_MISALIGNED;
-    }
+    sdReadBuffer = buffer;
+    sdReadSize = NumberOfBlocks * BlockSize;
+    // Discard dirty lines before IDMA overwrites these complete, aligned sectors.
+    SCB_InvalidateDCache_by_Addr(sdReadBuffer, sdReadSize);
 
-    SD_Handle.RXCplt = 1;
-
-    sdReadParameters.buffer = buffer;
-    sdReadParameters.BlockSize = BlockSize;
-    sdReadParameters.NumberOfBlocks = NumberOfBlocks;
-
-    HAL_StatusTypeDef status;
-    if ((status = HAL_SD_ReadBlocks_DMA(&hsd1, (uint8_t *)buffer, ReadAddress, NumberOfBlocks)) != HAL_OK) {
+    SD_Handle.readStatus = SD_BUSY;
+    if (HAL_SD_ReadBlocks_DMA(&hsd1, (uint8_t *)buffer, ReadAddress, NumberOfBlocks) != HAL_OK) {
+        SD_Handle.readStatus = SD_ERROR;
         return SD_ERROR;
     }
 
-    return ErrorState;
+    return SD_OK;
 }
 
 /**
@@ -627,7 +654,9 @@ void HAL_SD_TxCpltCallback(SD_HandleTypeDef *hsd)
 {
     UNUSED(hsd);
 
-    SD_Handle.TXCplt = 0;
+    if (SD_Handle.writeStatus == SD_BUSY) {
+        SD_Handle.writeStatus = SD_OK;
+    }
 }
 
 /**
@@ -639,36 +668,21 @@ void HAL_SD_RxCpltCallback(SD_HandleTypeDef *hsd)
 {
     UNUSED(hsd);
 
-    SD_Handle.RXCplt = 0;
-
-    /*
-       the SCB_InvalidateDCache_by_Addr() requires a 32-Byte aligned address,
-       adjust the address and the D-Cache size to invalidate accordingly.
-     */
-    uint32_t alignedAddr = (uint32_t)sdReadParameters.buffer &  ~0x1F;
-    SCB_InvalidateDCache_by_Addr((uint32_t*)alignedAddr, sdReadParameters.NumberOfBlocks * sdReadParameters.BlockSize + ((uint32_t)sdReadParameters.buffer - alignedAddr));
+    finishPendingRead(SD_OK);
 }
 
 void HAL_SD_ErrorCallback(SD_HandleTypeDef *hsd)
 {
     UNUSED(hsd);
-    if (SD_Handle.RXCplt) {
-        SD_Handle.RXErrors++;
-        SD_Handle.RXCplt = 0;
-    }
 
-    if (SD_Handle.TXCplt) {
-        SD_Handle.TXErrors++;
-        SD_Handle.TXCplt = 0;
-    }
+    failPendingTransfer();
 }
 
 void HAL_SD_AbortCallback(SD_HandleTypeDef *hsd)
 {
     UNUSED(hsd);
 
-    SD_Handle.TXCplt = 0;
-    SD_Handle.RXCplt = 0;
+    failPendingTransfer();
 }
 
 void SDMMC1_IRQHandler(void)

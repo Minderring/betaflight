@@ -45,7 +45,7 @@
 
 // Use this to speed up writing to SDCARD... asyncfatfs has limited support for multiblock write
 #define FATFS_BLOCK_CACHE_SIZE 16
-SDIO_WRITE_CACHE_ATTRIBUTES uint8_t writeCache[512 * FATFS_BLOCK_CACHE_SIZE] __attribute__ ((aligned (4)));
+SDIO_WRITE_CACHE_ATTRIBUTES uint8_t writeCache[512 * FATFS_BLOCK_CACHE_SIZE] __attribute__((aligned(CACHE_LINE_SIZE)));
 uint32_t cacheCount = 0;
 
 static void cache_write(uint8_t *buffer)
@@ -88,6 +88,9 @@ static bool sdcardSdio_isFunctional(void)
  */
 static void sdcard_reset(void)
 {
+#if ENABLE_SDIO_ABORT_TRANSFER
+    SD_AbortTransfer();
+#endif
     if (!sdcard_isInserted()) {
         sdcard.state = SDCARD_STATE_NOT_PRESENT;
         return;
@@ -357,7 +360,7 @@ static bool sdcardSdio_poll(void)
                 if (sdcard.pendingOperation.callback) {
                     sdcard.pendingOperation.callback(SDCARD_BLOCK_OPERATION_WRITE, sdcard.pendingOperation.blockIndex, sdcard.pendingOperation.buffer, sdcard.pendingOperation.callbackData);
                 }
-            } else if (writeStatus != SD_BUSY || millis() > sdcard.operationStartTime + SDCARD_TIMEOUT_WRITE_MSEC) {
+            } else if (writeStatus != SD_BUSY || millis() - sdcard.operationStartTime > SDCARD_TIMEOUT_WRITE_MSEC) {
                 sdcard_reset();
 
                 if (sdcard.pendingOperation.callback) {
@@ -399,7 +402,7 @@ static bool sdcardSdio_poll(void)
                     sdcard.profiler(SDCARD_BLOCK_OPERATION_WRITE, sdcard.pendingOperation.blockIndex, micros() - sdcard.pendingOperation.profileStartTime);
                 }
 #endif
-            } else if (millis() > sdcard.operationStartTime + SDCARD_TIMEOUT_WRITE_MSEC) {
+            } else if (millis() - sdcard.operationStartTime > SDCARD_TIMEOUT_WRITE_MSEC) {
                 /*
                  * The caller has already been told that their write has completed, so they will have discarded
                  * their buffer and have no hope of retrying the operation. But this should be very rare and it allows
@@ -431,7 +434,7 @@ static bool sdcardSdio_poll(void)
                     }
                 break;
                 case SDCARD_RECEIVE_BLOCK_IN_PROGRESS:
-                    if (millis() <= sdcard.operationStartTime + SDCARD_TIMEOUT_READ_MSEC) {
+                    if (millis() - sdcard.operationStartTime <= SDCARD_TIMEOUT_READ_MSEC) {
                         break; // Timeout not reached yet so keep waiting
                     }
                     // Timeout has expired, so fall through to convert to a fatal error
@@ -459,7 +462,7 @@ static bool sdcardSdio_poll(void)
                     sdcard.profiler(SDCARD_BLOCK_OPERATION_WRITE, sdcard.pendingOperation.blockIndex, micros() - sdcard.pendingOperation.profileStartTime);
                 }
 #endif
-            } else if (millis() > sdcard.operationStartTime + SDCARD_TIMEOUT_WRITE_MSEC) {
+            } else if (millis() - sdcard.operationStartTime > SDCARD_TIMEOUT_WRITE_MSEC) {
                 sdcard_reset();
             }
         break;
@@ -552,11 +555,7 @@ static sdcardOperationStatus_e sdcardSdio_writeBlock(uint32_t blockIndex, uint8_
          */
         sdcard_reset();
 
-        // Announce write failure:
-        if (sdcard.pendingOperation.callback) {
-            sdcard.pendingOperation.callback(SDCARD_BLOCK_OPERATION_WRITE, sdcard.pendingOperation.blockIndex, NULL, sdcard.pendingOperation.callbackData);
-        }
-            return SDCARD_OPERATION_FAILURE;
+        return SDCARD_OPERATION_FAILURE;
     }
 
     return SDCARD_OPERATION_IN_PROGRESS;
@@ -640,14 +639,6 @@ static bool sdcardSdio_readBlock(uint32_t blockIndex, uint8_t *buffer, sdcard_op
         return true;
     } else {
         sdcard_reset();
-        if (sdcard.pendingOperation.callback) {
-            sdcard.pendingOperation.callback(
-                SDCARD_BLOCK_OPERATION_READ,
-                sdcard.pendingOperation.blockIndex,
-                NULL,
-                sdcard.pendingOperation.callbackData
-            );
-        }
         return false;
     }
 }

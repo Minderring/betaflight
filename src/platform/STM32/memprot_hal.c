@@ -100,9 +100,32 @@ static bool memProtAddrIsUncached(uint32_t addr)
     return (rasr & MPU_RASR_S_Msk) || !(rasr & MPU_RASR_C_Msk);
 }
 
+static void memProtInsertEdge(uint32_t edge, uint32_t start, uint32_t end, uint32_t *edges, unsigned *count, unsigned maxEdges)
+{
+    if ((edge <= start) || (edge >= end) || (*count >= maxEdges)) {
+        return;
+    }
+
+    // Insertion sort, keeping the list ordered and free of duplicates
+    unsigned pos = *count;
+    while ((pos > 0) && (edges[pos - 1] > edge)) {
+        edges[pos] = edges[pos - 1];
+        pos--;
+    }
+    if ((pos < *count) && (edges[pos] == edge)) {
+        // Already present, so undo the shift
+        while (pos < *count) {
+            edges[pos] = edges[pos + 1];
+            pos++;
+        }
+        return;
+    }
+    edges[pos] = edge;
+    (*count)++;
+}
+
 // Collect the addresses within (start, end) at which the winning region, and so the
-// attributes in force, can change. Sub-region edges are not among them: memProtConfigure()
-// never disables a sub-region.
+// attributes in force, can change, including subregion boundaries when SRD is non-zero.
 static unsigned memProtCollectEdges(uint32_t start, uint32_t end, uint32_t *edges, unsigned maxEdges)
 {
     unsigned count = 0;
@@ -118,31 +141,20 @@ static unsigned memProtCollectEdges(uint32_t start, uint32_t end, uint32_t *edge
 
         const uint32_t size = 1U << (((regionRasr & MPU_RASR_SIZE_Msk) >> MPU_RASR_SIZE_Pos) + 1);
         const uint32_t base = regionRbar & ~(size - 1);
-        const uint32_t regionEdges[] = { base, base + size };
+        const uint32_t srd = (size >= 256) ? ((regionRasr & MPU_RASR_SRD_Msk) >> MPU_RASR_SRD_Pos) : 0;
 
-        for (unsigned i = 0; i < ARRAYLEN(regionEdges); i++) {
-            const uint32_t edge = regionEdges[i];
-
-            if ((edge <= start) || (edge >= end) || (count >= maxEdges)) {
-                continue;
-            }
-
-            // Insertion sort, keeping the list ordered and free of duplicates
-            unsigned pos = count;
-            while ((pos > 0) && (edges[pos - 1] > edge)) {
-                edges[pos] = edges[pos - 1];
-                pos--;
-            }
-            if ((pos < count) && (edges[pos] == edge)) {
-                // Already present, so undo the shift
-                while (pos < count) {
-                    edges[pos] = edges[pos + 1];
-                    pos++;
+        if (srd == 0) {
+            memProtInsertEdge(base, start, end, edges, &count, maxEdges);
+            memProtInsertEdge(base + size, start, end, edges, &count, maxEdges);
+        } else {
+            const uint32_t subSize = size / 8;
+            for (unsigned sub = 0; sub < 8; sub++) {
+                if (!(srd & (1U << sub))) {
+                    const uint32_t subStart = base + sub * subSize;
+                    memProtInsertEdge(subStart, start, end, edges, &count, maxEdges);
+                    memProtInsertEdge(subStart + subSize, start, end, edges, &count, maxEdges);
                 }
-                continue;
             }
-            edges[pos] = edge;
-            count++;
         }
     }
 
@@ -159,7 +171,7 @@ void memProtFindUncachedRange(uint32_t start, uint32_t end, uint32_t *uncachedSt
         return;
     }
 
-    uint32_t edges[2 * MAX_MPU_REGIONS];
+    uint32_t edges[9 * MAX_MPU_REGIONS];
     const unsigned edgeCount = memProtCollectEdges(start, end, edges, ARRAYLEN(edges));
 
     /* The edges cut [start, end) into spans of constant attributes, so one probe per span
@@ -201,7 +213,6 @@ void memProtConfigure(mpuRegion_t *regions, unsigned regionCount)
 
     // Setup common members
     MPU_InitStruct.Enable           = MPU_REGION_ENABLE;
-    MPU_InitStruct.SubRegionDisable = 0x00;
     MPU_InitStruct.TypeExtField     = MPU_TEX_LEVEL0;
 
     for (unsigned number = 0; number < regionCount; number++) {
@@ -211,8 +222,9 @@ void memProtConfigure(mpuRegion_t *regions, unsigned regionCount)
             memProtConfigError();
         }
 
-        MPU_InitStruct.Number      = number;
-        MPU_InitStruct.BaseAddress = region->start;
+        MPU_InitStruct.Number           = number;
+        MPU_InitStruct.BaseAddress      = region->start;
+        MPU_InitStruct.SubRegionDisable = 0x00;
 
         if (region->size) {
             MPU_InitStruct.Size = region->size;
@@ -251,6 +263,17 @@ void memProtConfigure(mpuRegion_t *regions, unsigned regionCount)
 
             MPU_InitStruct.BaseAddress = alignedStart;
             MPU_InitStruct.Size = msbpos;
+
+            // PMSAv7 regions of at least 256 bytes have eight equal subregions.
+            if (region->trimSubregions && regionBytes >= 256) {
+                const uint32_t subregionBytes = regionBytes / 8;
+                for (unsigned i = 0; i < 8; i++) {
+                    const uint32_t subStart = alignedStart + i * subregionBytes;
+                    if (subStart >= region->end || subStart + subregionBytes <= region->start) {
+                        MPU_InitStruct.SubRegionDisable |= 1U << i;
+                    }
+                }
+            }
         }
 
         // Copy per region attributes
