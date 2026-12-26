@@ -955,6 +955,16 @@ position_estimator_unittest_DEFINES := \
 		USE_RANGEFINDER= \
 		USE_OPTICALFLOW=
 
+micovio_estimator_unittest_SRC := \
+		$(USER_DIR)/io/micovio.c \
+		$(USER_DIR)/flight/micovio_estimator.c \
+		$(USER_DIR)/telemetry/mavlink_helpers.c \
+		$(USER_DIR)/common/maths.c
+
+micovio_estimator_unittest_DEFINES := \
+		USE_MICOVIO= \
+		USE_TELEMETRY_MAVLINK=
+
 position_nav_unittest_SRC := \
 		$(USER_DIR)/flight/position_nav.c \
 		$(USER_DIR)/common/maths.c \

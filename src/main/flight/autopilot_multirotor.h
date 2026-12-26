@@ -53,7 +53,11 @@ void positionControlReanchor(void);
 void autopilotSetSensorsOkStatus(bool ok); // latches the SensorsNotOk failure bit until sensors recover
 uint16_t autopilotGetEffectiveHoverThrottlePwm(void);
 void autopilotCaptureHoverThrottleForAltHold(void);
+void autopilotStartAltHoldThrottle(float previousThrottle);
+void autopilotMatchAltHoldHoverThrottle(void);
 void autopilotClearAltHoldHoverThrottle(void);
+void autopilotDecayAltHoldOnGround(timeUs_t taskIntervalUs);
+float autopilotGetThrottlePwm(void);
 bool isBelowLandingAltitude(void);
 
 typedef struct {

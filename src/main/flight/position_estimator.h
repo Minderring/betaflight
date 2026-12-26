@@ -98,3 +98,13 @@ void positionEstimatorResetXY(void);
 // Returns the GPS location captured when XY estimation became active (arm point).
 // Returns false if no GPS origin has been captured yet.
 bool positionEstimatorGetGpsOrigin(gpsLocation_t *out);
+
+#ifdef USE_MICOVIO
+bool positionEstimatorUsesMicoVioXY(void);
+bool positionEstimatorUsesMicoVioZ(void);
+float positionEstimatorGetHeadingDeg(void);
+bool positionEstimatorIsHeadingValid(void);
+uint32_t positionEstimatorGetMicoVioEpoch(void);
+bool positionEstimatorIsMicoVioBridgeActive(void);
+float positionEstimatorGetZAccelBias(void);
+#endif

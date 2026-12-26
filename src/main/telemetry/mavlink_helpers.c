@@ -23,7 +23,7 @@
 
 #include "platform.h"
 
-#if defined(USE_SERIALRX_MAVLINK) || defined(USE_TELEMETRY_MAVLINK)
+#if defined(USE_SERIALRX_MAVLINK) || defined(USE_TELEMETRY_MAVLINK) || defined(USE_MICOVIO)
 
 #include "telemetry/mavlink_lib.h"
 

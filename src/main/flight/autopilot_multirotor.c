@@ -116,6 +116,14 @@ static uint16_t apStatusFlags = 0;
 #define ALTITUDE_F_SCALE       0.02f // vertical velocity target scale (on the target itself, not its delta)
 #define ALTITUDE_VEL_CMD_MAX_DEFAULT_CM_S  1500.0f
 #define ALTITUDE_I_LIMIT      150.0f
+#ifdef USE_MICOVIO
+// Betaflight's stock altitude P/I scales (0.018 / 0.005, uint8 max 200) are sized for
+// noisy outdoor baro/GPS. Scale P by 2x and I by 4x when anchored by MicoVIO's low-lag
+// single-stage laser ToF/VIO Z-KF, and smooth throttle output at 10 Hz (matching INAV).
+#define MICOVIO_ALT_P_SCALE_MULT      2.0f
+#define MICOVIO_ALT_I_SCALE_MULT      4.0f
+#define MICOVIO_ALT_THROTTLE_LPF_HZ   6.5f
+#endif
 
 // Unified XY control: a single distance-based PIDAF law serves position hold,
 // nav missions and GPS rescue. D is a velocity-proportional factor, A is
@@ -178,6 +186,11 @@ static struct {
 
 static float altitudeI = 0.0f;
 static float throttleOut = 0.0f;
+static float throttleOutPwm = PWM_RANGE_MIN;
+#ifdef USE_MICOVIO
+static pt1Filter_t micoVioAltThrottleLpf;
+static bool micoVioAltThrottleLpfSeeded = false;
+#endif
 
 // (EF_EAST/EF_NORTH) is
 // defined in common/axis.h alongside the other earth-frame axis enums.
@@ -381,6 +394,9 @@ void autopilotInit(void)
     disableYawControl();
     setYawDisableReason(0);
     apYawRateLimitDps = 0.0f;
+#ifdef USE_MICOVIO
+    micoVioAltThrottleLpfSeeded = false;
+#endif
     positionNavInit();
 }
 
@@ -389,6 +405,10 @@ void resetAltitudeControl(void)
     landing.requested = false;
     altitudeI = 0.0f;
     throttleOut = 0.0f;
+    throttleOutPwm = PWM_RANGE_MIN;
+#ifdef USE_MICOVIO
+    micoVioAltThrottleLpfSeeded = false;
+#endif
 }
 
 uint16_t autopilotGetEffectiveHoverThrottlePwm(void)
@@ -412,9 +432,43 @@ void autopilotCaptureHoverThrottleForAltHold(void)
     altHoldCapturedHoverPwm = (uint16_t)lrintf(constrainf(rcThrottleToUs(rcCommand[THROTTLE]), (float)AP_HOVER_THROTTLE_CAPTURE_MIN, (float)AP_HOVER_THROTTLE_CAPTURE_MAX));
 }
 
+void autopilotStartAltHoldThrottle(float previousThrottle)
+{
+    throttleOut = constrainf(previousThrottle, 0.0f, 1.0f);
+    const float throttleMinUs = (float)MAX(rxConfig()->mincheck, PWM_RANGE_MIN);
+    throttleOutPwm = scaleRangef(throttleOut, 0.0f, 1.0f, throttleMinUs, (float)PWM_RANGE_MAX);
+    autopilotCaptureHoverThrottleForAltHold();
+}
+
+void autopilotMatchAltHoldHoverThrottle(void)
+{
+    if (altitudeKi <= 0.0f) {
+        return;
+    }
+    const float throttleMinUs = (float)MAX(rxConfig()->mincheck, PWM_RANGE_MIN);
+    const float prevPwm = scaleRangef(throttleOut, 0.0f, 1.0f, throttleMinUs, (float)PWM_RANGE_MAX);
+    const float tiltMultiplier = 1.0f / fmaxf(getCosTiltAngle(), 0.5f);
+    const float uncompOffset = (prevPwm - PWM_RANGE_MIN) / tiltMultiplier;
+    const float hoverOffset = (float)autopilotGetEffectiveHoverThrottlePwm() - PWM_RANGE_MIN;
+    altitudeI = constrainf(uncompOffset - hoverOffset, -ALTITUDE_I_LIMIT, ALTITUDE_I_LIMIT);
+}
+
 void autopilotClearAltHoldHoverThrottle(void)
 {
     altHoldCapturedHoverPwm = 0;
+}
+
+void autopilotDecayAltHoldOnGround(timeUs_t taskIntervalUs)
+{
+    // Ramp altitudeI downward quickly once touchdown is confirmed with descent stick held,
+    // so motors spool down to throttleMin in ~0.5 s instead of waiting for target crawl.
+    const float decayUs = 500.0f * US_TO_INTERVAL(taskIntervalUs);
+    altitudeI = fmaxf(altitudeI - decayUs, -ALTITUDE_I_LIMIT);
+}
+
+float autopilotGetThrottlePwm(void)
+{
+    return throttleOutPwm;
 }
 
 static void runAltitudeControl(float targetAltitudeCm, timeUs_t taskIntervalUs, float targetAltitudeVelCmS, float velLimitCmS)
@@ -425,8 +479,21 @@ static void runAltitudeControl(float targetAltitudeCm, timeUs_t taskIntervalUs, 
     const float verticalAcceleration = getAltitudeAccelerationControl();
     const float verticalVelocity = getAltitudeDerivativeControl();
     const float altitudeErrorCm = targetAltitudeCm - currentAltitudeCm;
+#ifdef USE_MICOVIO
+    const bool micoVioZ = positionEstimatorUsesMicoVioZ();
+    const float effAltitudeKp = micoVioZ ? (altitudeKp * MICOVIO_ALT_P_SCALE_MULT) : altitudeKp;
+    const float effAltitudeKi = micoVioZ ? (altitudeKi * MICOVIO_ALT_I_SCALE_MULT) : altitudeKi;
+    float itermRelax = (fabsf(altitudeErrorCm) < 200.0f) ? 1.0f : 0.1f;
+    if (micoVioZ && fabsf(targetAltitudeVelCmS) > 5.0f) {
+        // Relax Z integrator during stick climbs/descents to avoid stop-overshoot without softening hover.
+        itermRelax = fminf(itermRelax, 0.25f);
+    }
+#else
+    const float effAltitudeKp = altitudeKp;
+    const float effAltitudeKi = altitudeKi;
     const float itermRelax = (fabsf(altitudeErrorCm) < 200.0f) ? 1.0f : 0.1f; // don't accumulate too much iTerm with transient but large overshoots (>2m error )
-    altitudeI += altitudeErrorCm * altitudeKi * itermRelax * taskIntervalS;
+#endif
+    altitudeI += altitudeErrorCm * effAltitudeKi * itermRelax * taskIntervalS;
     altitudeI = constrainf(altitudeI, -ALTITUDE_I_LIMIT, ALTITUDE_I_LIMIT);
     const float velMax = (velLimitCmS > 1.0f) ? velLimitCmS : ALTITUDE_VEL_CMD_MAX_DEFAULT_CM_S;
     // P is opposed by D, so the climb settles where P + D = 0, i.e. at
@@ -435,7 +502,7 @@ static void runAltitudeControl(float targetAltitudeCm, timeUs_t taskIntervalUs, 
     // no authority over the climb and ascend/descend rate settings do nothing.
     // With D disabled there is nothing for P to settle against, so the clamp
     // would only strip the proportional response: leave P alone in that case.
-    float altitudeP = altitudeErrorCm * altitudeKp;
+    float altitudeP = altitudeErrorCm * effAltitudeKp;
     if (altitudeKd > 0.0f) {
         const float altitudePLimit = velMax * altitudeKd;
         altitudeP = constrainf(altitudeP, -altitudePLimit, altitudePLimit);
@@ -462,12 +529,29 @@ static void runAltitudeControl(float targetAltitudeCm, timeUs_t taskIntervalUs, 
                          + altitudeF
                          + hoverOffset;
 
+#ifdef USE_MICOVIO
+    if (micoVioZ) {
+        const float lpfGain = pt1FilterGain(MICOVIO_ALT_THROTTLE_LPF_HZ, taskIntervalS);
+        if (!micoVioAltThrottleLpfSeeded) {
+            pt1FilterInit(&micoVioAltThrottleLpf, lpfGain);
+            micoVioAltThrottleLpf.state = throttleOffset;
+            micoVioAltThrottleLpfSeeded = true;
+        } else {
+            pt1FilterUpdateCutoff(&micoVioAltThrottleLpf, lpfGain);
+            throttleOffset = pt1FilterApply(&micoVioAltThrottleLpf, throttleOffset);
+        }
+    } else {
+        micoVioAltThrottleLpfSeeded = false;
+    }
+#endif
+
     // Tilt Compensation and limiting
     const float tiltMultiplier = 1.0f / fmaxf(getCosTiltAngle(), 0.5f);
     throttleOffset *= tiltMultiplier;
 
     float newThrottle = PWM_RANGE_MIN + throttleOffset;
     newThrottle = constrainf(newThrottle, autopilotConfig()->throttleMin, autopilotConfig()->throttleMax);
+    throttleOutPwm = newThrottle;
 
     throttleOut = scaleRangef(newThrottle, MAX(rxConfig()->mincheck, PWM_RANGE_MIN), PWM_RANGE_MAX, 0.0f, 1.0f);
     throttleOut = constrainf(throttleOut, 0.0f, 1.0f);
@@ -711,7 +795,11 @@ void sticksSetTargetVelocity(void)
     const float stickPitch = getSetpointRate(PITCH) * velocityGainPitch;
     const float stickRoll  = getSetpointRate(ROLL)  * velocityGainRoll;
 
+#ifdef USE_MICOVIO
+    const float headingRad = DEGREES_TO_RADIANS(positionEstimatorGetHeadingDeg());
+#else
     const float headingRad = DECIDEGREES_TO_RADIANS(attitude.values.yaw);
+#endif
     const float cosYaw = cosf(headingRad);
     const float sinYaw = sinf(headingRad);
     targetVelocity.v[EF_NORTH] = (stickPitch * cosYaw) - (stickRoll * sinYaw);
@@ -836,13 +924,21 @@ static void updateYawControl(float dt, const positionEstimate3d_t *est)
     // requirement: a calibrated compass, or a GPS course it has gained confidence in.
     // Without it the controller would hold an arbitrary direction. Same requirement
     // GPS rescue applies.
+#ifdef USE_MICOVIO
+    if (!positionEstimatorIsHeadingValid()) {
+#else
     if (!imuIsHeadingValid()) {
+#endif
         disableYawControl();
         setYawDisableReason(6);
         return;
     }
 
+#ifdef USE_MICOVIO
+    const float headingDeg = positionEstimatorGetHeadingDeg();
+#else
     const float headingDeg = attitude.values.yaw * 0.1f;
+#endif
     float desiredHeadingDeg = 0.0f;
     bool haveDesiredHeading = false;
 
@@ -1448,7 +1544,11 @@ bool positionControl(void)
     }
 
     // Rotation from Earth Frame to Body Frame
+#ifdef USE_MICOVIO
+    const float headingRad = DEGREES_TO_RADIANS(positionEstimatorGetHeadingDeg());
+#else
     const float headingRad = DECIDEGREES_TO_RADIANS(attitude.values.yaw);
+#endif
     vector2_t headingV;
     vector2_t angleV;
 

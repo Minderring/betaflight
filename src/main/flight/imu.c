@@ -40,6 +40,9 @@
 
 #include "flight/gps_rescue.h"
 #include "flight/imu.h"
+#ifdef USE_MICOVIO
+#include "flight/micovio_estimator.h"
+#endif
 #include "flight/mixer.h"
 #include "flight/pid.h"
 #include "fc/rc.h"
@@ -920,6 +923,9 @@ void imuUpdateAttitude(timeUs_t currentTimeUs)
 #endif
         imuCalculateEstimatedAttitude(currentTimeUs);
         IMU_UNLOCK;
+#ifdef USE_MICOVIO
+        micoVioEstimatorRecordFcImu(currentTimeUs);
+#endif
 
         // Update the throttle correction for angle and supply it to the mixer
         int throttleAngleCorrection = 0;

@@ -71,6 +71,9 @@
 #include "io/gimbal_control.h"
 #include "io/gps.h"
 #include "io/ledstrip.h"
+#ifdef USE_MICOVIO
+#include "io/micovio.h"
+#endif
 #include "io/piniobox.h"
 #include "io/serial.h"
 #include "io/transponder_ir.h"
@@ -514,6 +517,9 @@ task_attribute_t task_attributes[TASK_COUNT] = {
 #ifdef USE_RANGEFINDER
     [TASK_RANGEFINDER] = DEFINE_TASK("RANGEFINDER", NULL, NULL, taskUpdateRangefinder, TASK_PERIOD_HZ(10), TASK_PRIORITY_MEDIUM),
 #endif
+#ifdef USE_MICOVIO
+    [TASK_MICOVIO] = DEFINE_TASK("MICOVIO", NULL, NULL, micoVioUpdate, TASK_PERIOD_HZ(200), TASK_PRIORITY_MEDIUM),
+#endif
 #ifdef USE_OPTICALFLOW
     [TASK_OPTICALFLOW] = DEFINE_TASK("OPTICALFLOW", NULL, NULL, taskUpdateOpticalflow, TASK_PERIOD_HZ(10), TASK_PRIORITY_MEDIUM),
 #endif
@@ -621,6 +627,9 @@ void tasksInit(void)
         setTaskEnabled(TASK_RANGEFINDER, featureIsEnabled(FEATURE_RANGEFINDER));
     }
 #endif
+#ifdef USE_MICOVIO
+    setTaskEnabled(TASK_MICOVIO, micoVioIsPortOpen());
+#endif
 
 #ifdef USE_OPTICALFLOW
     if (sensors(SENSOR_OPTICALFLOW)) {
@@ -651,11 +660,17 @@ void tasksInit(void)
 #ifdef USE_ALTITUDE_HOLD
     setTaskEnabled(TASK_ALTHOLD, sensors(SENSOR_BARO) ||
                                  featureIsEnabled(FEATURE_RANGEFINDER) ||
+#ifdef USE_MICOVIO
+                                 micoVioIsPortOpen() ||
+#endif
                                  featureIsEnabled(FEATURE_GPS));
 #endif
 
 #ifdef USE_POSITION_HOLD
     setTaskEnabled(TASK_POSHOLD, featureIsEnabled(FEATURE_GPS) ||
+#ifdef USE_MICOVIO
+                                 micoVioIsPortOpen() ||
+#endif
                                  featureIsEnabled(FEATURE_OPTICALFLOW));
 #endif
 
@@ -685,6 +700,9 @@ void tasksInit(void)
     setTaskEnabled(TASK_POSITION, sensors(SENSOR_BARO) ||
                                   featureIsEnabled(FEATURE_GPS) ||
                                   featureIsEnabled(FEATURE_RANGEFINDER) ||
+#ifdef USE_MICOVIO
+                                  micoVioIsPortOpen() ||
+#endif
                                   featureIsEnabled(FEATURE_OPTICALFLOW));
 #endif
 

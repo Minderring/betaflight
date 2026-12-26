@@ -45,10 +45,15 @@
 #include "drivers/rangefinder/rangefinder_nooploop.h"
 #include "drivers/rangefinder/rangefinder_pb04.h"
 #include "drivers/rangefinder/rangefinder_upt1.h"
+#include "drivers/rangefinder/rangefinder_micovio.h"
 #include "drivers/time.h"
 
 #include "fc/runtime_config.h"
 #include "io/serial.h"
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER_MICOVIO)
+#include "flight/micovio_estimator.h"
+#include "io/micovio.h"
+#endif
 
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
@@ -75,11 +80,18 @@ rangefinder_t rangefinder;
 #define RANGEFINDER_DYNAMIC_THRESHOLD           600     //Used to determine max. usable rangefinder disatance
 #define RANGEFINDER_DYNAMIC_FACTOR              75
 
+#ifndef DEFAULT_RANGEFINDER_HARDWARE
+#define DEFAULT_RANGEFINDER_HARDWARE RANGEFINDER_NONE
+#endif
+#ifndef DEFAULT_RANGEFINDER_UART
+#define DEFAULT_RANGEFINDER_UART SERIAL_PORT_NONE
+#endif
+
 PG_REGISTER_WITH_RESET_TEMPLATE(rangefinderConfig_t, rangefinderConfig, PG_RANGEFINDER_CONFIG, 1);
 
 PG_RESET_TEMPLATE(rangefinderConfig_t, rangefinderConfig,
-    .rangefinder_hardware = RANGEFINDER_NONE,
-    .rangefinder_uart = SERIAL_PORT_NONE,
+    .rangefinder_hardware = DEFAULT_RANGEFINDER_HARDWARE,
+    .rangefinder_uart = DEFAULT_RANGEFINDER_UART,
 );
 
 #ifdef USE_RANGEFINDER_HCSR04
@@ -98,7 +110,7 @@ static bool rangefinderDetect(rangefinderDev_t * dev, uint8_t rangefinderHardwar
 {
     rangefinderType_e rangefinderHardware = RANGEFINDER_NONE;
 
-#if !defined(USE_RANGEFINDER_HCSR04) && !defined(USE_RANGEFINDER_TF) && !defined(USE_RANGEFINDER_NOOPLOOP) && !defined(USE_RANGEFINDER_UPT1)
+#if !defined(USE_RANGEFINDER_HCSR04) && !defined(USE_RANGEFINDER_TF) && !defined(USE_RANGEFINDER_NOOPLOOP) && !defined(USE_RANGEFINDER_UPT1) && !defined(USE_RANGEFINDER_MICOVIO)
     UNUSED(dev);
 #endif
 
@@ -169,6 +181,15 @@ static bool rangefinderDetect(rangefinderDev_t * dev, uint8_t rangefinderHardwar
             break;
 #endif
 
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER_MICOVIO)
+        case RANGEFINDER_MICOVIO:
+            if (micoVioRangefinderDetect(dev)) {
+                rangefinderHardware = RANGEFINDER_MICOVIO;
+                rescheduleTask(TASK_RANGEFINDER, TASK_PERIOD_MS(dev->delayMs));
+            }
+            break;
+#endif
+
         case RANGEFINDER_NONE:
             rangefinderHardware = RANGEFINDER_NONE;
             break;
@@ -203,6 +224,8 @@ bool rangefinderInit(void)
     rangefinder.dev.init(&rangefinder.dev);
     rangefinder.rawAltitude = RANGEFINDER_OUT_OF_RANGE;
     rangefinder.calculatedAltitude = RANGEFINDER_OUT_OF_RANGE;
+    rangefinder.calculatedAltitudeFloat = (float)RANGEFINDER_OUT_OF_RANGE;
+    rangefinder.consecutiveInvalidCount = 0;
     rangefinder.maxTiltCos = cos_approx(DECIDEGREES_TO_RADIANS(rangefinder.dev.detectionConeExtendedDeciDegrees / 2.0f));
     rangefinder.lastValidResponseTimeMs = millis();
     rangefinder.lastDataTimeUs = 0;
@@ -331,15 +354,26 @@ bool rangefinderProcess(timeUs_t nowUs, float cosTiltAngle)
         }
         rangefinder.lastDataTimeUs = nowUs;
 
+        const bool isMicoVioRangefinder = (detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO);
+
         if (distance >= 0) {
             rangefinder.lastValidResponseTimeMs = millis();
-            rangefinder.rawAltitude = applyMedianFilter(distance);
+            rangefinder.consecutiveInvalidCount = 0;
+            // MicoVIO's laser ToF is pre-filtered; bypassing the 5-sample median saves ~46 ms of phase lag.
+            rangefinder.rawAltitude = isMicoVioRangefinder ? distance : applyMedianFilter(distance);
         } else if (distance == RANGEFINDER_OUT_OF_RANGE) {
             rangefinder.lastValidResponseTimeMs = millis();
-            rangefinder.rawAltitude = RANGEFINDER_OUT_OF_RANGE;
+            if (isMicoVioRangefinder && rangefinder.rawAltitude > 0 && rangefinder.consecutiveInvalidCount == 0) {
+                // Absorb isolated single-frame laser blinks without destabilizing Z velocity.
+                rangefinder.consecutiveInvalidCount = 1;
+            } else {
+                rangefinder.consecutiveInvalidCount = 2;
+                rangefinder.rawAltitude = RANGEFINDER_OUT_OF_RANGE;
+            }
         }
         else {
             // Invalid response / hardware failure
+            rangefinder.consecutiveInvalidCount = 2;
             rangefinder.rawAltitude = RANGEFINDER_HARDWARE_FAILURE;
         }
 
@@ -380,8 +414,18 @@ bool rangefinderProcess(timeUs_t nowUs, float cosTiltAngle)
     DEBUG_SET(DEBUG_RANGEFINDER, 5, lrintf(rangefinder.maxTiltCos * 1000.0f));  //!< Max Usable Tilt Cosine [unit:0.001]
     if (cosTiltAngle < rangefinder.maxTiltCos || rangefinder.rawAltitude < 0) {
         rangefinder.calculatedAltitude = RANGEFINDER_OUT_OF_RANGE;
+        rangefinder.calculatedAltitudeFloat = (float)RANGEFINDER_OUT_OF_RANGE;
     } else {
-        rangefinder.calculatedAltitude = rangefinder.rawAltitude * cosTiltAngle;
+        rangefinder.calculatedAltitudeFloat = (float)rangefinder.rawAltitude * cosTiltAngle;
+        rangefinder.calculatedAltitude = lrintf(rangefinder.calculatedAltitudeFloat);
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER_MICOVIO)
+        if (detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO
+            && rangefinder.consecutiveInvalidCount == 0) {
+            const micoVioObservation_t *obs = micoVioGetObservation();
+            const timeUs_t sampleRxUs = obs->distanceReceived ? obs->distanceRxTimeUs : rangefinder.lastDataTimeUs;
+            micoVioEstimatorObserveRange(rangefinder.calculatedAltitudeFloat, sampleRxUs);
+        }
+#endif
     }
 
     DEBUG_SET(DEBUG_RANGEFINDER, 1, rangefinder.rawAltitude);         //!< Raw Altitude [unit:cm]
@@ -397,6 +441,11 @@ bool rangefinderProcess(timeUs_t nowUs, float cosTiltAngle)
 int32_t rangefinderGetLatestAltitude(void)
 {
     return rangefinder.calculatedAltitude;
+}
+
+float rangefinderGetLatestAltitudeFloat(void)
+{
+    return rangefinder.calculatedAltitudeFloat;
 }
 
 int32_t rangefinderGetLatestRawAltitude(void)

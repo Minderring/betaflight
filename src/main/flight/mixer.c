@@ -116,6 +116,7 @@ void stopMotors(void)
 }
 
 static FAST_DATA_ZERO_INIT float throttle = 0;
+static FAST_DATA_ZERO_INIT float throttleBeforeAutopilot = 0;
 static FAST_DATA_ZERO_INIT float rcThrottle = 0;
 static FAST_DATA_ZERO_INIT float mixerThrottle = 0;
 static FAST_DATA_ZERO_INIT float motorOutputMin;
@@ -818,6 +819,9 @@ FAST_CODE_NOINLINE_CRITICAL void mixTable(timeUs_t currentTimeUs)
     }
 #endif
 
+    // Snapshot pilot collective before autopilot throttle override so ALT_HOLD entry is bumpless.
+    throttleBeforeAutopilot = throttle;
+
     // Never take an autopilot throttle from a platform that does not claim to
     // produce one - a stubbed control law would command zero and cut the motor.
 #ifdef USE_ALTITUDE_HOLD
@@ -887,6 +891,11 @@ void mixerSetThrottleAngleCorrection(int correctionValue)
 float mixerGetThrottle(void)
 {
     return mixerThrottle;
+}
+
+float mixerGetThrottleBeforeMotorMix(void)
+{
+    return throttleBeforeAutopilot;
 }
 
 float mixerGetRcThrottle(void)

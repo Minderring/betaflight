@@ -191,6 +191,7 @@ COMMON_SRC = \
             flight/position_estimator.c \
             flight/position_filter.c \
             flight/position_nav.c \
+            flight/micovio_estimator.c \
             flight/pos_hold_multirotor.c \
             flight/pos_hold_wing.c \
             flight/rpm_filter.c \
@@ -263,6 +264,7 @@ COMMON_SRC = \
             drivers/rangefinder/rangefinder_nooploop.c \
             drivers/rangefinder/rangefinder_pb04.c \
             drivers/rangefinder/rangefinder_upt1.c \
+            drivers/rangefinder/rangefinder_micovio.c \
             drivers/vtx_common.c \
             drivers/vtx_table.c \
             io/dashboard.c \
@@ -271,6 +273,7 @@ COMMON_SRC = \
             io/displayport_max7456.c \
             io/displayport_msp.c \
             io/displayport_oled.c \
+            io/micovio.c \
             io/displayport_srxl.c \
             io/displayport_crsf.c \
             io/displayport_hott.c \

@@ -144,6 +144,9 @@ typedef enum {
 #ifdef USE_RANGEFINDER
     TASK_RANGEFINDER,
 #endif
+#ifdef USE_MICOVIO
+    TASK_MICOVIO,
+#endif
 #ifdef USE_OPTICALFLOW
     TASK_OPTICALFLOW,
 #endif

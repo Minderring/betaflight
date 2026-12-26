@@ -113,6 +113,11 @@ bool cliMode = false;
 #include "flight/mixer.h"
 #include "flight/pid.h"
 #include "flight/position.h"
+#ifdef USE_MICOVIO
+#include "flight/micovio_estimator.h"
+#include "flight/position_estimator.h"
+#include "io/micovio.h"
+#endif
 #include "flight/servos.h"
 
 #include "io/asyncfatfs/asyncfatfs.h"
@@ -4120,6 +4125,55 @@ RAM_CODE static void cliMcuId(const char *cmdName, char *cmdline)
 
     cliPrintLinef("mcu_id %08x%08x%08x", U_ID_0, U_ID_1, U_ID_2);
 }
+
+#ifdef USE_MICOVIO
+RAM_CODE static void cliMicoVio(const char *cmdName, char *cmdline)
+{
+    UNUSED(cmdName);
+    UNUSED(cmdline);
+
+    const timeUs_t now = micros();
+    const micoVioStats_t *st = micoVioGetStats();
+    const micoVioObservation_t *obs = micoVioGetObservation();
+    const micoVioEstimate_t *est = micoVioEstimatorGetEstimate();
+    const micoVioVerticalEstimate_t *vz = micoVioEstimatorGetVertical();
+
+    cliPrintLinef("port=%d rx=%lu ovr=%lu valid=%lu dist=%lu odom=%lu err=%lu gaps=%lu",
+        st->portOpen ? 1 : 0, (unsigned long)st->rxBytes, (unsigned long)st->rxOverruns,
+        (unsigned long)st->validFrames, (unsigned long)st->distanceFrames, (unsigned long)st->odometryFrames,
+        (unsigned long)st->frameErrors, (unsigned long)st->sequenceGaps);
+    if (obs->distanceReceived) {
+        cliPrintLinef("tof=%ucm qual=%u age=%ldms range=[%u,%u]",
+            obs->distanceCm, obs->distanceQuality, (long)(cmpTimeUs(now, obs->distanceRxTimeUs) / 1000),
+            obs->distanceMinCm, obs->distanceMaxCm);
+    } else {
+        cliPrintLine("tof=NONE");
+    }
+    if (st->odometryFrames > 0) {
+        cliPrintLinef("odom: N=%ldmm E=%ldmm Z=%ldmm yaw=%ldddeg q=%d rst=%u age=%ldms",
+            obs->positionValid ? lrintf(obs->northCm * 10.0f) : 0L,
+            obs->positionValid ? lrintf(obs->eastCm * 10.0f) : 0L,
+            obs->altitudeValid ? lrintf(obs->altitudeCm * 10.0f) : 0L,
+            obs->yawValid ? lrintf(obs->yawDegrees * 10.0f) : 0L,
+            obs->quality, obs->resetCounter, (long)(cmpTimeUs(now, obs->odometryRxTimeUs) / 1000));
+    } else {
+        cliPrintLine("odom=NONE");
+    }
+    cliPrintLinef("kf_xy: st=%u trk=%d ep=%lu N=%ldmm E=%ldmm vN=%ld vE=%ld bN=%ld bE=%ld yaw=%ldddeg steps=%lu",
+        (unsigned)est->status, micoVioEstimatorIsTracking(now) ? 1 : 0, (unsigned long)est->epoch,
+        lrintf(est->northCm * 10.0f), lrintf(est->eastCm * 10.0f),
+        lrintf(est->velNorthCms * 10.0f), lrintf(est->velEastCms * 10.0f),
+        lrintf(est->accelBiasNorthCmss), lrintf(est->accelBiasEastCmss),
+        lrintf(est->yawDeg * 10.0f), (unsigned long)est->stepCount);
+    cliPrintLinef("kf_z: valid=%d bridge=%d odomZ=%ldmm odomVz=%ld estZ=%ldmm estVz=%ld zb=%ld",
+        micoVioEstimatorVerticalValid(now) ? 1 : 0,
+        positionEstimatorIsMicoVioBridgeActive() ? 1 : 0,
+        lrintf(vz->altCm * 10.0f), lrintf(vz->velCms * 10.0f),
+        lrintf(positionEstimatorGetAltitudeCm() * 10.0f),
+        lrintf(positionEstimatorGetVerticalVelocity() * 10.0f),
+        lrintf(positionEstimatorGetZAccelBias()));
+}
+#endif
 
 #if ENABLE_LCD_CONSOLE
 RAM_CODE static void cliLcd(const char *cmdName, char *cmdline)
@@ -8857,6 +8911,9 @@ const clicmd_t cmdTable[] = {
 #endif
     CLI_COMMAND_DEF("map", "configure rc channel order", "[<map>]", cliMap),
     CLI_COMMAND_DEF("mcu_id", "id of the microcontroller", NULL, cliMcuId),
+#ifdef USE_MICOVIO
+    CLI_COMMAND_DEF("micovio", "show MicoVIO MAVLink and estimator status", NULL, cliMicoVio),
+#endif
 #ifndef USE_QUAD_MIXER_ONLY
     CLI_COMMAND_DEF("mixer", "configure mixer", "list\r\n\t<name>", cliMixer),
 #endif

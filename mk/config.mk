@@ -50,6 +50,15 @@ INCLUDE_DIRS       += $(CONFIG_PATH)
 # include the config's config.mk if it exists
 -include $(CONFIG_PATH)/config.mk
 
+# MicoAir743v2 onboard baro address (SPL06/DPS310 at 0x77=119) and MicoVIO on UART4
+ifeq ($(CONFIG),MICOAIR743V2)
+TARGET_FLAGS += -DDEFAULT_BARO_I2C_ADDRESS=119
+TARGET_FLAGS += -DUSE_MICOVIO -DUSE_RANGEFINDER_MICOVIO
+TARGET_FLAGS += -DMICOVIO_UART=SERIAL_PORT_UART4
+TARGET_FLAGS += -DDEFAULT_RANGEFINDER_HARDWARE=RANGEFINDER_MICOVIO
+TARGET_FLAGS += -DDEFAULT_RANGEFINDER_UART=SERIAL_PORT_UART4
+endif
+
 # OCTOSPI_FLASH_CHIP selects the flash chip wired to the OCTOSPI/XSPI peripheral.
 # Set in per-config config.mk (e.g. OCTOSPI_FLASH_CHIP := MX66UW1G45G). Emits both
 # USE_FLASH_<chip> (chip driver gating) and OCTOSPI_FLASH_CHIP_<chip> (build-time

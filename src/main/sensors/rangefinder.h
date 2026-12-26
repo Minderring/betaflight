@@ -47,6 +47,7 @@ typedef enum {
     RANGEFINDER_NOOPLOOP_F2MINI = 14,
     RANGEFINDER_UPT1          = 15,
     RANGEFINDER_PB04          = 16,
+    RANGEFINDER_MICOVIO       = 17,
     RANGEFINDER_HARDWARE_COUNT,
 } rangefinderType_e;
 
@@ -62,6 +63,8 @@ typedef struct rangefinder_s {
     float maxTiltCos;
     int32_t rawAltitude;
     int32_t calculatedAltitude;
+    float calculatedAltitudeFloat;
+    uint8_t consecutiveInvalidCount;
     timeMs_t lastValidResponseTimeMs;
     timeUs_t lastDataTimeUs;
     timeDelta_t dataIntervalUs;
@@ -75,6 +78,7 @@ void rangefinderResetDynamicThreshold(void);
 bool rangefinderInit(void);
 
 int32_t rangefinderGetLatestAltitude(void);
+float rangefinderGetLatestAltitudeFloat(void);
 int32_t rangefinderGetLatestRawAltitude(void);
 
 timeUs_t rangefinderGetLatestSampleTimeUs(void);

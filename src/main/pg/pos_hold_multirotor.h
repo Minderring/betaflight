@@ -30,7 +30,8 @@
 typedef enum {
     POSHOLD_SOURCE_AUTO = 0,
     POSHOLD_SOURCE_GPS_ONLY,
-    POSHOLD_SOURCE_OPTICALFLOW_ONLY
+    POSHOLD_SOURCE_OPTICALFLOW_ONLY,
+    POSHOLD_SOURCE_MICOVIO_ONLY
 } posHoldSource_e;
 
 typedef struct posHoldConfig_s {

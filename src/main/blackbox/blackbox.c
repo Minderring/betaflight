@@ -67,6 +67,13 @@
 #include "flight/mixer.h"
 #include "flight/pid.h"
 #include "flight/position.h"
+#ifdef USE_MICOVIO
+#include "flight/alt_hold.h"
+#include "flight/autopilot.h"
+#include "flight/micovio_estimator.h"
+#include "flight/position_estimator.h"
+#include "io/micovio.h"
+#endif
 #include "flight/rpm_filter.h"
 #include "flight/servos.h"
 #include "flight/imu.h"
@@ -307,6 +314,25 @@ static const blackboxDeltaFieldDefinition_t blackboxMainFields[] = {
     {"eRPM",  5, UNSIGNED, .Ipredict = PREDICT(0),       .Iencode = ENCODING(UNSIGNED_VB), .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(MOTOR_6_HAS_RPM)},
     {"eRPM",  6, UNSIGNED, .Ipredict = PREDICT(0),       .Iencode = ENCODING(UNSIGNED_VB), .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(MOTOR_7_HAS_RPM)},
     {"eRPM",  7, UNSIGNED, .Ipredict = PREDICT(0),       .Iencode = ENCODING(UNSIGNED_VB), .Ppredict = PREDICT(PREVIOUS),      .Pencode = ENCODING(SIGNED_VB), CONDITION(MOTOR_8_HAS_RPM)},
+#endif
+
+#ifdef USE_MICOVIO
+    {"vioRaw", 0, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 2, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 3, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 4, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 5, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 6, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioRaw", 7, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 0, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 1, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 2, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 3, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 4, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 5, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 6, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
+    {"vioEst", 7, SIGNED, .Ipredict = PREDICT(0), .Iencode = ENCODING(TAG8_8SVB), .Ppredict = PREDICT(PREVIOUS), .Pencode = ENCODING(TAG8_8SVB), CONDITION(MICOVIO)},
 #endif /* USE_DSHOT_TELEMETRY */
 };
 
@@ -404,6 +430,10 @@ typedef struct blackboxMainState_s {
 #ifdef USE_PITOT
     int32_t airspeed;
     int32_t diffPressure;
+#endif
+#ifdef USE_MICOVIO
+    int32_t vioRaw[8];
+    int32_t vioEst[8];
 #endif
 } blackboxMainState_t;
 
@@ -587,6 +617,10 @@ STATIC_UNIT_TESTED bool testBlackboxConditionUncached(flightLogFieldCondition_e 
 #ifdef USE_PITOT
     case CONDITION(PITOT):
         return isFieldEnabled(FIELD_SELECT(PITOT));
+#endif
+#ifdef USE_MICOVIO
+    case CONDITION(MICOVIO):
+        return micoVioIsPortOpen();
 #endif
 
     case FLIGHT_LOG_FIELD_CONDITION_NOT_LOGGING_EVERY_FRAME:
@@ -821,6 +855,13 @@ static void writeIntraframe(void)
     }
 #endif
 
+#ifdef USE_MICOVIO
+    if (testBlackboxCondition(CONDITION(MICOVIO))) {
+        blackboxWriteTag8_8SVB(blackboxCurrent->vioRaw, ARRAYLEN(blackboxCurrent->vioRaw));
+        blackboxWriteTag8_8SVB(blackboxCurrent->vioEst, ARRAYLEN(blackboxCurrent->vioEst));
+    }
+#endif
+
     //Rotate our history buffers:
 
     //The current state becomes the new "before" state
@@ -1005,6 +1046,20 @@ static void writeInterframe(void)
                 blackboxWriteSignedVB(blackboxCurrent->erpm[x] - blackboxLast->erpm[x]);
             }
         }
+    }
+#endif
+
+#ifdef USE_MICOVIO
+    if (testBlackboxCondition(CONDITION(MICOVIO))) {
+        int32_t vioDeltas[8];
+        for (unsigned x = 0; x < ARRAYLEN(blackboxCurrent->vioRaw); x++) {
+            vioDeltas[x] = blackboxCurrent->vioRaw[x] - blackboxLast->vioRaw[x];
+        }
+        blackboxWriteTag8_8SVB(vioDeltas, ARRAYLEN(vioDeltas));
+        for (unsigned x = 0; x < ARRAYLEN(blackboxCurrent->vioEst); x++) {
+            vioDeltas[x] = blackboxCurrent->vioEst[x] - blackboxLast->vioEst[x];
+        }
+        blackboxWriteTag8_8SVB(vioDeltas, ARRAYLEN(vioDeltas));
     }
 #endif
 
@@ -1364,6 +1419,53 @@ static void loadMainState(timeUs_t currentTimeUs)
 #ifdef USE_SERVOS
     for (unsigned i = 0; i < ARRAYLEN(blackboxCurrent->servo); i++) {
         blackboxCurrent->servo[i] = servo[i];
+    }
+#endif
+
+#ifdef USE_MICOVIO
+    if (testBlackboxCondition(CONDITION(MICOVIO))) {
+        const micoVioObservation_t *obs = micoVioGetObservation();
+        const micoVioEstimate_t *vioEst = micoVioEstimatorGetEstimate();
+        const positionEstimate3d_t *posEst = positionEstimatorGetEstimate();
+        const micoVioStats_t *vioStats = micoVioGetStats();
+        const int32_t odomAgeMs = (vioStats->odometryFrames > 0)
+            ? constrain(cmpTimeUs(currentTimeUs, obs->odometryRxTimeUs) / 1000, 0, 9999)
+            : 9999;
+        const int32_t statusBits = (int32_t)(vioEst->status & 0x0F)
+            | (micoVioEstimatorIsTracking(currentTimeUs) ? (1 << 4) : 0)
+            | (positionEstimatorUsesMicoVioXY() ? (1 << 5) : 0)
+            | (positionEstimatorIsMicoVioBridgeActive() ? (1 << 6) : 0)
+            | (micoVioEstimatorVerticalValid(currentTimeUs) ? (1 << 7) : 0)
+            | (positionEstimatorUsesMicoVioZ() ? (1 << 8) : 0);
+
+        blackboxCurrent->vioRaw[0] = obs->positionValid ? lrintf(obs->northCm * 10.0f) : 0;
+        blackboxCurrent->vioRaw[1] = obs->positionValid ? lrintf(obs->eastCm * 10.0f) : 0;
+        blackboxCurrent->vioRaw[2] = obs->altitudeValid ? lrintf(obs->altitudeCm * 10.0f) : 0;
+        blackboxCurrent->vioRaw[3] = obs->yawValid ? lrintf(obs->yawDegrees * 10.0f) : 0;
+#ifdef USE_RANGEFINDER
+        blackboxCurrent->vioRaw[4] = sensors(SENSOR_RANGEFINDER)
+            ? lrintf(rangefinderGetLatestAltitudeFloat() * 10.0f)
+            : -10;
+#else
+        blackboxCurrent->vioRaw[4] = -10;
+#endif
+        blackboxCurrent->vioRaw[5] = obs->quality;
+        blackboxCurrent->vioRaw[6] = statusBits;
+        blackboxCurrent->vioRaw[7] = odomAgeMs;
+
+        blackboxCurrent->vioEst[0] = lrintf(posEst->position.v[ENU_N] * 10.0f);
+        blackboxCurrent->vioEst[1] = lrintf(posEst->position.v[ENU_E] * 10.0f);
+        blackboxCurrent->vioEst[2] = lrintf(posEst->velocity.v[ENU_N] * 10.0f);
+        blackboxCurrent->vioEst[3] = lrintf(posEst->velocity.v[ENU_E] * 10.0f);
+        blackboxCurrent->vioEst[4] = lrintf(posEst->position.v[ENU_U] * 10.0f);
+        blackboxCurrent->vioEst[5] = lrintf(posEst->velocity.v[ENU_U] * 10.0f);
+#if defined(USE_ALTITUDE_HOLD) && !defined(USE_WING)
+        blackboxCurrent->vioEst[6] = isAltHoldActive() ? lrintf(altHoldGetTargetAltitudeCm() * 10.0f) : 0;
+        blackboxCurrent->vioEst[7] = isAltHoldActive() ? lrintf(autopilotGetThrottlePwm()) : 0;
+#else
+        blackboxCurrent->vioEst[6] = 0;
+        blackboxCurrent->vioEst[7] = 0;
+#endif
     }
 #endif
 #else

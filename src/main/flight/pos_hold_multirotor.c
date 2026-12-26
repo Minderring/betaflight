@@ -52,6 +52,10 @@ typedef struct posHoldState_s {
     bool isControlOk;
     bool areSensorsOk;
     float deadband;
+#ifdef USE_MICOVIO
+    uint32_t micoVioEpoch;
+    bool micoVioEpochValid;
+#endif
 } posHoldState_t;
 
 static posHoldState_t posHold;
@@ -118,6 +122,9 @@ void updatePosHold(timeUs_t currentTimeUs)
             resetPositionControl(POSHOLD_TASK_RATE_HZ);
             posHold.isControlOk = true;
             posHold.isEnabled = true;
+#ifdef USE_MICOVIO
+            posHold.micoVioEpochValid = false;
+#endif
         }
     } else {
         if (posHold.isEnabled) {
@@ -142,7 +149,24 @@ void updatePosHold(timeUs_t currentTimeUs)
                 // Re-anchor the hold at the current position instead.
                 autopilotSetSensorsOkStatus(true); // clear the latched SensorsNotOk bit
                 positionControlReanchor();
+#ifdef USE_MICOVIO
+                posHold.micoVioEpochValid = false;
+#endif
             }
+#ifdef USE_MICOVIO
+            if (positionEstimatorUsesMicoVioXY()) {
+                const uint32_t epoch = positionEstimatorGetMicoVioEpoch();
+                if (posHold.micoVioEpochValid && epoch != posHold.micoVioEpoch) {
+                    // VIO relocalized or restarted its local frame: re-anchor cleanly.
+                    positionControlReanchor();
+                    autopilotDisableYawControl();
+                }
+                posHold.micoVioEpoch = epoch;
+                posHold.micoVioEpochValid = true;
+            } else {
+                posHold.micoVioEpochValid = false;
+            }
+#endif
             posHold.isControlOk = positionControl();
         } else {
             // Latch the SensorsNotOk failure bit; positionControl() is skipped while

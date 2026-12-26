@@ -33,9 +33,16 @@
 #include "flight/autopilot.h"
 #include "flight/failsafe.h"
 #include "flight/flight_plan_nav.h"
+#ifndef UNIT_TEST
+#include "flight/mixer.h"
+#endif
 #include "flight/position.h"
 #include "flight/position_estimator.h"
 #include "flight/position_nav.h"
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+#include "sensors/rangefinder.h"
+#include "sensors/sensors.h"
+#endif
 
 #include "rx/rx.h"
 #include "pg/autopilot.h"
@@ -52,12 +59,16 @@
 
 typedef struct {
     bool isActive;
+    bool firstUpdate;
     float targetAltitudeCm;
     float maxClimbRate;
     float targetVelocity;
     float deadband;
     bool allowStickAdjustment;
     float emergencyDescentRateCmS;  // > 0 while an emergency descent has been commanded
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+    timeUs_t touchdownTimeUs;       // continuous on-ground dwell while descending
+#endif
 } altHoldState_t;
 
 altHoldState_t altHold;
@@ -80,31 +91,48 @@ static void altHoldReset(void)
     resetAltitudeControl();
     altHold.targetAltitudeCm = getAltitudeCmControl();
     altHold.targetVelocity = 0.0f;
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+    altHold.touchdownTimeUs = 0;
+#endif
 }
 
 void altHoldInit(void)
 {
     altHold.isActive = false;
+    altHold.firstUpdate = false;
     altHold.deadband = altHoldConfig()->deadband / 100.0f;
     altHold.allowStickAdjustment = altHoldConfig()->deadband;
     altHold.maxClimbRate = altHoldConfig()->climbRate * 10.0f; // 50 in CLI means 500cm/s
     altHoldReset();
 }
 
-static void altHoldProcessTransitions(void) {
+float altHoldGetTargetAltitudeCm(void)
+{
+    return altHold.targetAltitudeCm;
+}
 
+void altHoldProcessTransitions(void)
+{
     if (FLIGHT_MODE(ALT_HOLD_MODE)) {
         if (!altHold.isActive) {
             altHoldReset();
+#ifndef UNIT_TEST
+            autopilotStartAltHoldThrottle(mixerGetThrottleBeforeMotorMix());
+#else
             autopilotCaptureHoverThrottleForAltHold();
+#endif
             altHold.isActive = true;
+            altHold.firstUpdate = true;
         }
     } else {
         if (altHold.isActive) {
-            resetAltitudeControl();  // Reset throttle output when exiting altitude hold
+            if (!FLIGHT_MODE(GPS_RESCUE_MODE)) {
+                resetAltitudeControl();  // Reset throttle output when exiting altitude hold
+            }
             autopilotClearAltHoldHoverThrottle();
         }
         altHold.isActive = false;
+        altHold.firstUpdate = false;
     }
 }
 
@@ -139,13 +167,41 @@ static void altHoldUpdateTargetAltitude(timeUs_t taskIntervalUs)
 
     const float maxClimbRate = altHold.maxClimbRate;
     altHold.targetVelocity = stickFactor * maxClimbRate;
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+    // Smooth touchdown cushion in Betaflight ALT_HOLD (no SURFACE mode): taper downward
+    // velocity linearly from maxClimbRate at 30 cm AGL down to 25 cm/s below 15 cm AGL.
+    // Once skids sit stably on the ground (AGL <= 6 cm, |vZ| < 8 cm/s for 0.35 s) with
+    // descent still commanded, release the soft cap and decay altitudeI so motors spool down fast.
+    if (altHold.targetVelocity < 0.0f && sensors(SENSOR_RANGEFINDER) && rangefinderIsHealthy()) {
+        const float aglCm = rangefinderGetLatestAltitudeFloat();
+        if (aglCm >= 0.0f && aglCm <= 6.0f && fabsf(getAltitudeDerivativeControl()) < 12.0f) {
+            altHold.touchdownTimeUs += taskIntervalUs;
+        } else if (aglCm > 8.0f) {
+            altHold.touchdownTimeUs = 0;
+        }
+
+        if (altHold.touchdownTimeUs >= 350000) {
+            altHold.targetVelocity = -fmaxf(maxClimbRate, 150.0f);
+#ifndef UNIT_TEST
+            autopilotDecayAltHoldOnGround(taskIntervalUs);
+#endif
+        } else if (aglCm >= 0.0f && aglCm < 30.0f) {
+            const float softLimit = scaleRangef(constrainf(aglCm, 15.0f, 30.0f), 15.0f, 30.0f, 25.0f, maxClimbRate);
+            altHold.targetVelocity = fmaxf(altHold.targetVelocity, -softLimit);
+        }
+    } else {
+        altHold.touchdownTimeUs = 0;
+    }
+#endif
     // prevent pilot altitude adjustments from moving the target altitude so far away from current altitude
     // that it might be difficult to get back to a similar target altitude in a reasonable time.
     // the altitude target cannot be moved to a location that cannot be reached in 1s at maxClimbRate
     // this constrains the P and I response to user target changes, but not D of F responses
-    if (fabsf(getAltitudeCmControl() - altHold.targetAltitudeCm) < maxClimbRate * 1.0f /* s */) {
-        altHold.targetAltitudeCm += altHold.targetVelocity * US_TO_INTERVAL(taskIntervalUs);
-    }
+    const float currentAltCm = getAltitudeCmControl();
+    altHold.targetAltitudeCm = constrainf(
+        altHold.targetAltitudeCm + altHold.targetVelocity * US_TO_INTERVAL(taskIntervalUs),
+        currentAltCm - maxClimbRate,
+        currentAltCm + maxClimbRate);
 }
 
 // The rate of the landing alt hold is flying, if any: a flight plan landing, a commanded
@@ -189,7 +245,8 @@ static void altHoldUpdate(timeUs_t taskIntervalUs)
     // A nav leg owns the vertical channel while one is flying. It states the altitude it is
     // commanding right now (already ramped at the leg's rate), the rate that goes with it, and the
     // cap on that rate. Nothing here re-derives any of it, or asks what the leg is for.
-    if (positionNavHasActiveTarget()) {
+    const bool hasNavTarget = positionNavHasActiveTarget();
+    if (hasNavTarget) {
         const positionNavCommand_t *navCmd = positionNavGetActiveCommand();
         if (navCmd->includeAltitude) {
             targetAltitudeCm = positionNavGetTargetAltitudeCm();
@@ -198,6 +255,16 @@ static void altHoldUpdate(timeUs_t taskIntervalUs)
             // track it, so alt hold does not revert to a pre-nav target altitude when the leg ends
             altHold.targetAltitudeCm = targetAltitudeCm;
         }
+    }
+
+    if (altHold.firstUpdate) {
+#ifndef UNIT_TEST
+        if (targetAltitudeVelocity == 0.0f && calculateThrottleStatus() != THROTTLE_LOW
+            && !failsafeIsActive() && !FLIGHT_MODE(AUTOPILOT_MODE) && !hasNavTarget) {
+            autopilotMatchAltHoldHoverThrottle();
+        }
+#endif
+        altHold.firstUpdate = false;
     }
 
     altitudeControl(targetAltitudeCm, taskIntervalUs, targetAltitudeVelocity, velLimitCmS);

@@ -107,6 +107,10 @@
 #include "flight/pid.h"
 #include "flight/pid_init.h"
 #include "flight/position.h"
+#ifdef USE_MICOVIO
+#include "flight/micovio_estimator.h"
+#include "io/micovio.h"
+#endif
 #include "flight/pos_hold.h"
 #include "flight/servos.h"
 
@@ -877,6 +881,10 @@ void initPhase3(void)
     baroStartCalibration();
 #endif
 
+#ifdef USE_MICOVIO
+    micoVioEnsureInit();
+    micoVioEstimatorInit();
+#endif
     positionInit();
     autopilotInit();
 #if ENABLE_FLIGHT_PLAN

@@ -825,7 +825,7 @@
 #endif // USE_OPTICALFLOW_PB04
 
 // Bottom-up: individual rangefinder drivers → USE_RANGEFINDER
-#if defined(USE_RANGEFINDER_HCSR04) || defined(USE_RANGEFINDER_TF) || defined(USE_RANGEFINDER_MT) || defined(USE_RANGEFINDER_NOOPLOOP) || defined(USE_RANGEFINDER_UPT1) || defined(USE_RANGEFINDER_PB04)
+#if defined(USE_RANGEFINDER_HCSR04) || defined(USE_RANGEFINDER_TF) || defined(USE_RANGEFINDER_MT) || defined(USE_RANGEFINDER_NOOPLOOP) || defined(USE_RANGEFINDER_UPT1) || defined(USE_RANGEFINDER_PB04) || defined(USE_RANGEFINDER_MICOVIO)
 #ifndef USE_RANGEFINDER
 #define USE_RANGEFINDER
 #endif
@@ -982,6 +982,10 @@ extern struct linker_symbol __fontdata_end;
 #define ENABLE_SDIO_EXTERNAL_DMA 0
 #endif
 
+#if !defined(ENABLE_SDIO_ABORT_TRANSFER)
+#define ENABLE_SDIO_ABORT_TRANSFER 0
+#endif
+
 #if !defined(ENABLE_LED_STRIP_INVERSION)
 #define ENABLE_LED_STRIP_INVERSION 0
 #endif
@@ -1027,8 +1031,8 @@ extern struct linker_symbol __fontdata_end;
 #define USE_OSD_NAV_MAP
 #endif
 
-#if defined(USE_POSITION_HOLD) && !(defined(USE_GPS) || defined(USE_OPTICALFLOW))
-#error "USE_POSITION_HOLD requires USE_GPS and/or USE_OPTICALFLOW to be defined"
+#if defined(USE_POSITION_HOLD) && !(defined(USE_GPS) || defined(USE_OPTICALFLOW) || defined(USE_MICOVIO))
+#error "USE_POSITION_HOLD requires USE_GPS, USE_OPTICALFLOW, and/or USE_MICOVIO to be defined"
 #endif
 
 #if !defined(ENABLE_TELEMETRY_MAVLINK_MISSION)

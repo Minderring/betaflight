@@ -1291,6 +1291,10 @@ void processRxModes(timeUs_t currentTimeUs)
     } else {
         DISABLE_FLIGHT_MODE(ALT_HOLD_MODE);
     }
+#ifndef USE_WING
+    // Sync ALT_HOLD entry/exit immediately before the 3.2 kHz mixer consumes ALT_HOLD_MODE.
+    altHoldProcessTransitions();
+#endif
 #endif
 
 #ifdef USE_POSITION_HOLD
