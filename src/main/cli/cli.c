@@ -4165,7 +4165,11 @@ RAM_CODE static void cliMicoVio(const char *cmdName, char *cmdline)
         lrintf(est->velNorthCms * 10.0f), lrintf(est->velEastCms * 10.0f),
         lrintf(est->accelBiasNorthCmss), lrintf(est->accelBiasEastCmss),
         lrintf(est->yawDeg * 10.0f), (unsigned long)est->stepCount);
-    cliPrintLinef("kf_z: valid=%d bridge=%d odomZ=%ldmm odomVz=%ld estZ=%ldmm estVz=%ld zb=%ld",
+    const micoVioZSource_e zSrc = positionEstimatorGetMicoVioZSource();
+    const char *zSrcName = (zSrc == MICOVIO_Z_SOURCE_ODOM) ? "ODOM"
+        : ((zSrc == MICOVIO_Z_SOURCE_TOF) ? "TOF" : "NONE");
+    cliPrintLinef("kf_z: src=%s valid=%d bridge=%d odomZ=%ldmm odomVz=%ld estZ=%ldmm estVz=%ld zb=%ld",
+        zSrcName,
         micoVioEstimatorVerticalValid(now) ? 1 : 0,
         positionEstimatorIsMicoVioBridgeActive() ? 1 : 0,
         lrintf(vz->altCm * 10.0f), lrintf(vz->velCms * 10.0f),

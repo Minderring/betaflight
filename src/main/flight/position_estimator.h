@@ -100,8 +100,15 @@ void positionEstimatorResetXY(void);
 bool positionEstimatorGetGpsOrigin(gpsLocation_t *out);
 
 #ifdef USE_MICOVIO
+typedef enum {
+    MICOVIO_Z_SOURCE_NONE = 0,
+    MICOVIO_Z_SOURCE_TOF,
+    MICOVIO_Z_SOURCE_ODOM,
+} micoVioZSource_e;
+
 bool positionEstimatorUsesMicoVioXY(void);
 bool positionEstimatorUsesMicoVioZ(void);
+micoVioZSource_e positionEstimatorGetMicoVioZSource(void);
 float positionEstimatorGetHeadingDeg(void);
 bool positionEstimatorIsHeadingValid(void);
 uint32_t positionEstimatorGetMicoVioEpoch(void);

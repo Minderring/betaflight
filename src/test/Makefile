@@ -958,11 +958,16 @@ position_estimator_unittest_DEFINES := \
 micovio_estimator_unittest_SRC := \
 		$(USER_DIR)/io/micovio.c \
 		$(USER_DIR)/flight/micovio_estimator.c \
+		$(USER_DIR)/flight/position_estimator.c \
+		$(USER_DIR)/flight/position_filter.c \
 		$(USER_DIR)/telemetry/mavlink_helpers.c \
-		$(USER_DIR)/common/maths.c
+		$(USER_DIR)/common/maths.c \
+		$(USER_DIR)/common/vector.c
 
 micovio_estimator_unittest_DEFINES := \
 		USE_MICOVIO= \
+		USE_RANGEFINDER= \
+		USE_BARO= \
 		USE_TELEMETRY_MAVLINK=
 
 position_nav_unittest_SRC := \

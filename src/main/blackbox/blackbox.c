@@ -1436,7 +1436,8 @@ static void loadMainState(timeUs_t currentTimeUs)
             | (positionEstimatorUsesMicoVioXY() ? (1 << 5) : 0)
             | (positionEstimatorIsMicoVioBridgeActive() ? (1 << 6) : 0)
             | (micoVioEstimatorVerticalValid(currentTimeUs) ? (1 << 7) : 0)
-            | (positionEstimatorUsesMicoVioZ() ? (1 << 8) : 0);
+            | (positionEstimatorUsesMicoVioZ() ? (1 << 8) : 0)
+            | ((positionEstimatorGetMicoVioZSource() == MICOVIO_Z_SOURCE_ODOM) ? (1 << 9) : 0);
 
         blackboxCurrent->vioRaw[0] = obs->positionValid ? lrintf(obs->northCm * 10.0f) : 0;
         blackboxCurrent->vioRaw[1] = obs->positionValid ? lrintf(obs->eastCm * 10.0f) : 0;

@@ -507,15 +507,33 @@ static timeDelta_t opticalFlowHoldDurationUs = 0;
 #ifdef USE_MICOVIO
 static bool micoVioXYActive = false;
 static bool micoVioZActive = false;
+static micoVioZSource_e micoVioZSource = MICOVIO_Z_SOURCE_NONE;
 static float micoVioHeadingDeg = 0.0f;
 static uint32_t micoVioEpoch = 0;
 static bool micoVioTofActive = false;
 static bool micoVioBridgeActive = false;
+static bool micoVioOdomZActive = false;
 static bool odomZOffsetValid = false;
 static float odomZBridgeOffsetCm = 0.0f;
 static uint32_t odomZBridgeEpoch = 0;
 static zStepGate_t odomZStepGate;
+static bool tofFallbackOffsetValid = false;
+static float tofFallbackOffsetCm = 0.0f;
+static uint32_t tofFallbackEpoch = 0;
+static bool lastPublishedZValid = false;
+static float lastPublishedZCm = 0.0f;
 static float zAccelBiasCmss = 0.0f;
+
+// CLI A/B selector for MicoVIO indoor vertical control:
+// - ALTITUDE_SOURCE_RANGEFINDER_PREFER / DEFAULT: ODOM-z primary (world-frame, smooth over
+//   obstacles and high tilt) -> laser ToF bump-free hot-standby fallback -> Baro emergency.
+// - ALTITUDE_SOURCE_RANGEFINDER_ONLY: laser ToF AGL primary -> ODOM-z bridge fallback.
+static bool micoVioPreferOdomZ(void)
+{
+    const uint8_t altSource = positionConfig()->altitude_source;
+    return altSource == ALTITUDE_SOURCE_RANGEFINDER_PREFER ||
+           altSource == ALTITUDE_SOURCE_DEFAULT;
+}
 #endif
 
 static void initZCalEntries(void)
@@ -598,14 +616,21 @@ void positionEstimatorInit(void)
 #ifdef USE_MICOVIO
     micoVioXYActive = false;
     micoVioZActive = false;
+    micoVioZSource = MICOVIO_Z_SOURCE_NONE;
     micoVioHeadingDeg = 0.0f;
     micoVioEpoch = 0;
     micoVioTofActive = false;
     micoVioBridgeActive = false;
+    micoVioOdomZActive = false;
     odomZOffsetValid = false;
     odomZBridgeOffsetCm = 0.0f;
     odomZBridgeEpoch = 0;
     odomZStepGate = (zStepGate_t){ 0 };
+    tofFallbackOffsetValid = false;
+    tofFallbackOffsetCm = 0.0f;
+    tofFallbackEpoch = 0;
+    lastPublishedZValid = false;
+    lastPublishedZCm = 0.0f;
     zAccelBiasCmss = 0.0f;
 #endif
 
@@ -1036,10 +1061,10 @@ static void feedBaroMeasurements(timeUs_t nowUs)
     baroR *= baroGroundEffectRScale(nowUs);
 #endif
 #ifdef USE_MICOVIO
-    // Indoors, while MicoVIO ToF or ODOM-z bridge actively anchors Z, bypass baro fusion
+    // Indoors, while MicoVIO ODOM-z or ToF actively anchors Z, bypass baro fusion
     // completely so large indoor pressure swings cannot drag kfUp, while keeping baro
-    // cross-calibrated against kfUp for seamless emergency fallback if both ToF and VIO fail.
-    if (altSource != ALTITUDE_SOURCE_BARO_ONLY && (micoVioTofActive || micoVioBridgeActive)) {
+    // cross-calibrated against the final estimate for seamless emergency fallback.
+    if (altSource != ALTITUDE_SOURCE_BARO_ONLY && (micoVioOdomZActive || micoVioTofActive || micoVioBridgeActive)) {
         const float baroRelativeAltCm = baroAltCm - baroAltOffsetCm;
         DEBUG_SET(DEBUG_ALTITUDE, 1, lrintf(baroRelativeAltCm));  //!< Relative Baro Altitude [unit:cm]
         baroStepGate.hasReference = false;
@@ -1149,6 +1174,19 @@ static void feedRangefinderMeasurements(timeUs_t nowUs)
         return;
     }
 
+#ifdef USE_MICOVIO
+    const bool isMicoVioRf = (detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO);
+    // When ODOM-z is the active world-frame primary Z source, keep ToF out of background kfUp
+    // and skip AGL frame rebasing so flying over obstacles cannot drag kfUp or shift the world
+    // datum; ToF stays hot in micoVioEstimatorObserveRange() for instant bump-free fallback and
+    // landing AGL cushion.
+    if (rangefinderFeedsZ && isMicoVioRf && micoVioPreferOdomZ() && micoVioEstimatorVerticalValid(nowUs)) {
+        DEBUG_SET(DEBUG_ALTITUDE, 0, lrintf(rangefinderOffsetSet ? (altCm - rangefinderAltOffsetCm) : altCm));  //!< Relative Rangefinder Altitude [unit:cm]
+        micoVioTofActive = true;
+        return;
+    }
+#endif
+
     if (!rangefinderOffsetSet) {
         // The rangefinder measures distance to the ground, not height above the
         // estimator origin, so the offset stands for the ground height beneath us.
@@ -1207,9 +1245,6 @@ static void feedRangefinderMeasurements(timeUs_t nowUs)
 
     // Rangefinder has low noise; give it very low R when source prefers it
     float rfR = R_RANGEFINDER_ALT;
-#ifdef USE_MICOVIO
-    const bool isMicoVioRf = (detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO);
-#endif
     if (altSource == ALTITUDE_SOURCE_RANGEFINDER_ONLY ||
         altSource == ALTITUDE_SOURCE_RANGEFINDER_PREFER) {
 #ifdef USE_MICOVIO
@@ -1275,17 +1310,23 @@ static void feedRangefinderMeasurements(timeUs_t nowUs)
 }
 
 #ifdef USE_MICOVIO
-// Bridge Z estimation with MicoVIO delayed Z-KF (ODOMETRY -z) whenever ToF is temporarily
-// unavailable (out of range, high tilt, dark surface), anchored seamlessly to the ToF datum.
+// Feed MicoVIO delayed Z-KF (ODOMETRY -z) into background kfUp either as primary world-frame Z
+// (RANGEFINDER_PREFER / DEFAULT) or as ToF range-loss bridge (RANGEFINDER_ONLY).
 static void feedMicoVioVerticalBridge(timeUs_t nowUs)
 {
     micoVioBridgeActive = false;
+    micoVioOdomZActive = false;
 
 #ifdef USE_RANGEFINDER
-    if (micoVioTofActive || !rangefinderFeedsZAltitude()) {
+    if (!rangefinderFeedsZAltitude()) {
         return;
     }
 #endif
+
+    const bool odomPreferred = micoVioPreferOdomZ();
+    if (!odomPreferred && micoVioTofActive) {
+        return;
+    }
 
     if (!micoVioEstimatorVerticalValid(nowUs)) {
         return;
@@ -1293,7 +1334,9 @@ static void feedMicoVioVerticalBridge(timeUs_t nowUs)
 
     const micoVioVerticalEstimate_t *mvz = micoVioEstimatorGetVertical();
     if (!odomZOffsetValid || odomZBridgeEpoch != mvz->epoch) {
-        odomZBridgeOffsetCm = mvz->altCm - (estimate.isValidZ ? kalmanGetPosition(&kfUp) : 0.0f);
+        const float anchorZCm = lastPublishedZValid ? lastPublishedZCm
+            : (estimate.isValidZ ? kalmanGetPosition(&kfUp) : 0.0f);
+        odomZBridgeOffsetCm = mvz->altCm - anchorZCm;
         odomZBridgeEpoch = mvz->epoch;
         odomZOffsetValid = true;
         odomZStepGate = (zStepGate_t){ 0 };
@@ -1319,7 +1362,8 @@ static void feedMicoVioVerticalBridge(timeUs_t nowUs)
             -MICOVIO_Z_BIAS_LIMIT_CMSS, MICOVIO_Z_BIAS_LIMIT_CMSS);
     }
 
-    micoVioBridgeActive = true;
+    micoVioOdomZActive = odomPreferred;
+    micoVioBridgeActive = !odomPreferred;
     zCal[CAL_Z_RF].active = true;
     lastZMeasurementUs = nowUs;
 }
@@ -1502,7 +1546,7 @@ void positionEstimatorUpdate(void)
     // integrating small gravity-removal errors.
 #ifdef USE_MICOVIO
     const float zAccelInput = ARMING_FLAG(ARMED) ? (accelUp - zAccelBiasCmss) : 0.0f;
-    const float zAccelR = (micoVioTofActive || micoVioBridgeActive) ? R_MICOVIO_ACCEL_Z : R_ACCEL_Z;
+    const float zAccelR = (micoVioZSource != MICOVIO_Z_SOURCE_NONE) ? R_MICOVIO_ACCEL_Z : R_ACCEL_Z;
     kalmanUpdateAcceleration(&kfUp, zAccelInput, zAccelR);
 #else
     kalmanUpdateAcceleration(&kfUp, ARMING_FLAG(ARMED) ? accelUp : 0.0f, R_ACCEL_Z);
@@ -1577,46 +1621,113 @@ void positionEstimatorUpdate(void)
     estimate.trustZ = 1.0f / (1.0f + kalmanGetPositionVariance(&kfUp) / 10000.0f);
 
 #ifdef USE_MICOVIO
+    const micoVioZSource_e prevMicoVioZSource = micoVioZSource;
     micoVioZActive = false;
+    micoVioZSource = MICOVIO_Z_SOURCE_NONE;
 #ifdef USE_RANGEFINDER
     if (rangefinderFeedsZAltitude()) {
-        if (micoVioTofActive && rangefinderOffsetSet && micoVioEstimatorRangeValid(nowUs)) {
-            // Single-stage IMU-driven 3-state laser ToF Z-KF: eliminates double-cascade lag
-            // and gives exact-quadrature vertical velocity for crisp indoor ALT_HOLD.
-            const micoVioVerticalEstimate_t *mvTof = micoVioEstimatorGetRange();
-            const float zCm = mvTof->altCm - rangefinderAltOffsetCm;
-            estimate.position.v[ENU_U] = zCm;
-            estimate.velocity.v[ENU_U] = mvTof->velCms;
-            estimate.acceleration.v[ENU_U] = mvTof->accelCmss;
-            estimate.trustZ = 1.0f;
-            estimate.isValidZ = true;
-            micoVioZActive = true;
+        if (micoVioPreferOdomZ()) {
             if (micoVioEstimatorVerticalValid(nowUs)) {
+                // Priority 1 (RANGEFINDER_PREFER / DEFAULT): world-frame ODOM-z delayed Z-KF.
+                // Smooth over obstacles and high tilt; re-anchor bump-free on epoch change or
+                // return from ToF/baro fallback so ALT_HOLD target sees zero step jump.
                 const micoVioVerticalEstimate_t *mvOdom = micoVioEstimatorGetVertical();
-                odomZBridgeOffsetCm = mvOdom->altCm - zCm;
-                odomZBridgeEpoch = mvOdom->epoch;
-                odomZOffsetValid = true;
-                odomZStepGate.lastAcceptedCm = zCm;
-                odomZStepGate.hasReference = true;
-                odomZStepGate.consecutiveRejects = 0;
+                const bool needAnchor = !odomZOffsetValid
+                    || odomZBridgeEpoch != mvOdom->epoch
+                    || (prevMicoVioZSource != MICOVIO_Z_SOURCE_ODOM && lastPublishedZValid);
+                if (needAnchor) {
+                    const float anchorZCm = lastPublishedZValid ? lastPublishedZCm : 0.0f;
+                    odomZBridgeOffsetCm = mvOdom->altCm - anchorZCm;
+                    odomZBridgeEpoch = mvOdom->epoch;
+                    odomZOffsetValid = true;
+                    odomZStepGate.lastAcceptedCm = anchorZCm;
+                    odomZStepGate.hasReference = true;
+                    odomZStepGate.consecutiveRejects = 0;
+                }
+                const float zCm = mvOdom->altCm - odomZBridgeOffsetCm;
+                estimate.position.v[ENU_U] = zCm;
+                estimate.velocity.v[ENU_U] = mvOdom->velCms;
+                estimate.acceleration.v[ENU_U] = mvOdom->accelCmss;
+                estimate.trustZ = 1.0f;
+                estimate.isValidZ = true;
+                micoVioZActive = true;
+                micoVioZSource = MICOVIO_Z_SOURCE_ODOM;
+                micoVioBridgeActive = false;
+                tofFallbackOffsetValid = false;
+                zCal[CAL_Z_RF].active = true;
+            } else if (micoVioTofActive && micoVioEstimatorRangeValid(nowUs)) {
+                // Priority 2: laser ToF delayed Z-KF hot-standby fallback on VIO loss.
+                // Anchor datum at the exact handover instant (never continuously during ODOM-z
+                // flight) so losing VIO directly over an obstacle causes zero altitude step.
+                const micoVioVerticalEstimate_t *mvTof = micoVioEstimatorGetRange();
+                if (!tofFallbackOffsetValid
+                    || tofFallbackEpoch != mvTof->epoch
+                    || prevMicoVioZSource != MICOVIO_Z_SOURCE_TOF) {
+                    const float anchorZCm = lastPublishedZValid ? lastPublishedZCm : 0.0f;
+                    tofFallbackOffsetCm = mvTof->altCm - anchorZCm;
+                    tofFallbackEpoch = mvTof->epoch;
+                    tofFallbackOffsetValid = true;
+                    rangefinderAltOffsetCm = tofFallbackOffsetCm;
+                    rangefinderOffsetSet = true;
+                    rangefinderStepGate.hasReference = false;
+                    rangefinderStepGate.consecutiveRejects = 0;
+                }
+                const float zCm = mvTof->altCm - tofFallbackOffsetCm;
+                estimate.position.v[ENU_U] = zCm;
+                estimate.velocity.v[ENU_U] = mvTof->velCms;
+                estimate.acceleration.v[ENU_U] = mvTof->accelCmss;
+                estimate.trustZ = 0.9f;
+                estimate.isValidZ = true;
+                micoVioZActive = true;
+                micoVioZSource = MICOVIO_Z_SOURCE_TOF;
+                micoVioBridgeActive = true;
+                zCal[CAL_Z_RF].active = true;
             }
-        } else if (micoVioBridgeActive && micoVioEstimatorVerticalValid(nowUs)) {
-            // Direct single-stage ODOM-z bridge on ToF range loss (anchored bump-free to ToF datum).
-            const micoVioVerticalEstimate_t *mvOdom = micoVioEstimatorGetVertical();
-            if (!odomZOffsetValid || odomZBridgeEpoch != mvOdom->epoch) {
-                odomZBridgeOffsetCm = mvOdom->altCm - kalmanGetPosition(&kfUp);
-                odomZBridgeEpoch = mvOdom->epoch;
-                odomZOffsetValid = true;
+        } else {
+            // RANGEFINDER_ONLY: laser ToF AGL primary -> ODOM-z bridge fallback (A/B mode).
+            if (micoVioTofActive && rangefinderOffsetSet && micoVioEstimatorRangeValid(nowUs)) {
+                const micoVioVerticalEstimate_t *mvTof = micoVioEstimatorGetRange();
+                const float zCm = mvTof->altCm - rangefinderAltOffsetCm;
+                estimate.position.v[ENU_U] = zCm;
+                estimate.velocity.v[ENU_U] = mvTof->velCms;
+                estimate.acceleration.v[ENU_U] = mvTof->accelCmss;
+                estimate.trustZ = 1.0f;
+                estimate.isValidZ = true;
+                micoVioZActive = true;
+                micoVioZSource = MICOVIO_Z_SOURCE_TOF;
+                micoVioBridgeActive = false;
+                if (micoVioEstimatorVerticalValid(nowUs)) {
+                    const micoVioVerticalEstimate_t *mvOdom = micoVioEstimatorGetVertical();
+                    odomZBridgeOffsetCm = mvOdom->altCm - zCm;
+                    odomZBridgeEpoch = mvOdom->epoch;
+                    odomZOffsetValid = true;
+                    odomZStepGate.lastAcceptedCm = zCm;
+                    odomZStepGate.hasReference = true;
+                    odomZStepGate.consecutiveRejects = 0;
+                }
+            } else if (micoVioBridgeActive && micoVioEstimatorVerticalValid(nowUs)) {
+                const micoVioVerticalEstimate_t *mvOdom = micoVioEstimatorGetVertical();
+                if (!odomZOffsetValid || odomZBridgeEpoch != mvOdom->epoch) {
+                    const float anchorZCm = lastPublishedZValid ? lastPublishedZCm : kalmanGetPosition(&kfUp);
+                    odomZBridgeOffsetCm = mvOdom->altCm - anchorZCm;
+                    odomZBridgeEpoch = mvOdom->epoch;
+                    odomZOffsetValid = true;
+                }
+                estimate.position.v[ENU_U] = mvOdom->altCm - odomZBridgeOffsetCm;
+                estimate.velocity.v[ENU_U] = mvOdom->velCms;
+                estimate.acceleration.v[ENU_U] = mvOdom->accelCmss;
+                estimate.trustZ = 0.9f;
+                estimate.isValidZ = true;
+                micoVioZActive = true;
+                micoVioZSource = MICOVIO_Z_SOURCE_ODOM;
             }
-            estimate.position.v[ENU_U] = mvOdom->altCm - odomZBridgeOffsetCm;
-            estimate.velocity.v[ENU_U] = mvOdom->velCms;
-            estimate.acceleration.v[ENU_U] = 0.0f;
-            estimate.trustZ = 0.9f;
-            estimate.isValidZ = true;
-            micoVioZActive = true;
         }
     }
 #endif
+    if (estimate.isValidZ) {
+        lastPublishedZCm = estimate.position.v[ENU_U];
+        lastPublishedZValid = true;
+    }
 #endif
 
     // Calibrate drifting sensor offsets against final anchored Z estimate
@@ -1768,11 +1879,17 @@ void positionEstimatorResetZ(void)
 #endif
 #ifdef USE_MICOVIO
     micoVioZActive = false;
+    micoVioZSource = MICOVIO_Z_SOURCE_NONE;
     micoVioTofActive = false;
     micoVioBridgeActive = false;
+    micoVioOdomZActive = false;
     odomZOffsetValid = false;
     odomZBridgeOffsetCm = 0.0f;
     odomZStepGate = (zStepGate_t){ 0 };
+    tofFallbackOffsetValid = false;
+    tofFallbackOffsetCm = 0.0f;
+    lastPublishedZValid = false;
+    lastPublishedZCm = 0.0f;
     zAccelBiasCmss = 0.0f;
 #endif
 
@@ -1817,6 +1934,11 @@ bool positionEstimatorUsesMicoVioZ(void)
     return micoVioZActive;
 }
 
+micoVioZSource_e positionEstimatorGetMicoVioZSource(void)
+{
+    return micoVioZSource;
+}
+
 float positionEstimatorGetHeadingDeg(void)
 {
     return micoVioXYActive ? micoVioHeadingDeg : (attitude.values.yaw * 0.1f);
@@ -1839,8 +1961,11 @@ bool positionEstimatorIsMicoVioBridgeActive(void)
 
 float positionEstimatorGetZAccelBias(void)
 {
+    if (micoVioZSource == MICOVIO_Z_SOURCE_ODOM && micoVioEstimatorVerticalValid(micros())) {
+        return micoVioEstimatorGetVertical()->accelBiasCmss;
+    }
 #ifdef USE_RANGEFINDER
-    if (micoVioZActive && micoVioTofActive && micoVioEstimatorRangeValid(micros())) {
+    if (micoVioZSource == MICOVIO_Z_SOURCE_TOF && micoVioEstimatorRangeValid(micros())) {
         return micoVioEstimatorGetRange()->accelBiasCmss;
     }
 #endif
